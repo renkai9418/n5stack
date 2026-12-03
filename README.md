@@ -1,0 +1,196 @@
+# N5Stack 固件
+
+N5Stack 是基于 ESP32-S3 的声递（MageAI）设备固件，支持 ES3C40P 和义星 Y2。设备可通过一次性配对码连接工作站，查看授权会话、使用语音草稿，并在确认后把文字发送给 Codex。ES3C40P 可将语音速记保存到 microSD 卡并离线查看。
+
+已联网的设备可以在「设置 → 关于与更新」检查 OTA。首次安装或恢复可使用 [网页刷机](https://aistudio.gadgetlabs.cn/firmware)，工作站客户端在 [下载页](https://aistudio.gadgetlabs.cn/downloads)。
+
+## 编译和烧录
+
+使用 ESP-IDF v5.5.2。进入此目录并加载 ESP-IDF 环境后，按板子的 USB 连接方式选配置：
+
+```sh
+# ESP32-S3 原生 USB Serial/JTAG
+idf.py build
+idf.py -p /dev/cu.usbmodemXXXX flash
+
+# CP210x、CH34x 等 USB 转 UART 口，使用独立编译目录
+idf.py -B build-uart -D SDKCONFIG="$PWD/build-uart/sdkconfig" -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.uart" build
+idf.py -B build-uart -D SDKCONFIG="$PWD/build-uart/sdkconfig" -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.uart" -p /dev/cu.usbserialXXXX flash
+```
+
+上述默认配置按 4 MB Flash 构建。对于经探测确认的 16 MB 原生 USB 开发板，使用同一个编译目录和参数构建、烧录：
+
+```sh
+idf.py -B build-s3-16mb -D SDKCONFIG="$PWD/build-s3-16mb/sdkconfig" -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.s3-16mb" build
+idf.py -B build-s3-16mb -D SDKCONFIG="$PWD/build-s3-16mb/sdkconfig" -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.s3-16mb" -p /dev/cu.usbmodemXXXX flash
+```
+
+烧录前核对芯片和 Flash 容量。实际串口名取 `ls /dev/cu.*` 新出现的一项。
+
+## ES3C40P 屏幕板
+
+板厂资料标注 ST7796S SPI 屏（320×480）、FT6336U I²C 触控和 ES8311 I²S 音频。用专用配置启用板载屏幕、触控、麦克风和 8 MB PSRAM。[板厂参数与引脚表](https://www.lcdwiki.com/zh/4.0inch_ESP32-S3_Display)
+
+```sh
+idf.py -B build-es3c40p -D SDKCONFIG="$PWD/build-es3c40p/sdkconfig" -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.s3-16mb;sdkconfig.es3c40p" build
+idf.py -B build-es3c40p -D SDKCONFIG="$PWD/build-es3c40p/sdkconfig" -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.s3-16mb;sdkconfig.es3c40p" -p /dev/cu.usbmodemXXXX flash
+```
+
+屏幕上点 **Sessions** 并选会话，点 **Refresh** 取近期历史，点 **Stop** 请求取消任务。用配对码绑定后，按住 **Hold to talk** 录音，设备同时通过 Wi-Fi 把音频发给 Studio 转写。转写出现在可滚动的草稿区域，点 **Send** 才进入 Codex 会话，也可以点 **Discard**。串口 `mic-test` 命令读取 1 秒并报告采样数和幅度，不转写或提交。
+
+### Wi-Fi 联调
+
+已绑定的 ES3C40P 可以复用原来的 Wi-Fi、HTTPS 证书和设备令牌连接轻量 Codex 工作站。以下为旧版 Orca 工作站的局域网联调流程。日常使用可直接走下文的公网配对。
+
+轻量工作站支持新版设备首页。开机联网后会自动显示工作台，读取 Codex 的真实账号配额和已授权会话状态。固件采用 14 px 中文字库和紧凑的会话布局。普通选项在会话底部显示，命令与文件审批在 Mac 管理页处理。
+
+在 Mac 工作站新建 Codex 会话，或勾选已有会话的「同步到设备」。设备首页会自动更新已授权会话列表。切换首页和会话时先显示设备本地页面，工作站数据随后刷新。
+
+ES3C40P 支持 2.4 GHz Wi-Fi。开发板和 Mac 连到同一个、允许设备互访的网络。给 Orca 工作站配置加上：
+
+```json
+"lan": {
+  "address": "192.168.0.20",
+  "port": 16773,
+  "certFile": "/absolute/path/workstation.pem",
+  "keyFile": "/absolute/path/workstation-key.pem"
+}
+```
+
+把地址换成 Mac 的实际局域网地址。证书可以用本地 OpenSSL 生成，名称为 `mageai-workstation`，SAN 含这个名称和 Mac 地址。私钥和工作站配置应放在仓库之外。
+
+```sh
+umask 077
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -sha256 -days 825 \
+  -subj '/CN=mageai-workstation' \
+  -addext 'subjectAltName=DNS:mageai-workstation,IP:192.168.0.20' \
+  -addext 'basicConstraints=critical,CA:TRUE' \
+  -addext 'keyUsage=critical,digitalSignature,keyCertSign' \
+  -addext 'extendedKeyUsage=serverAuth' \
+  -out workstation.pem -keyout workstation-key.pem
+```
+
+用上述配置启动 Orca，确认工作站日志里有 `Device HTTPS listening`。关闭占用开发板串口的 USB 桥，在 ESP-IDF 环境下运行 `python tools/provision_wifi.py /dev/cu.usbmodemXXXX /absolute/path/workstation.json`。打开它输出的本机页面，填 Wi-Fi 名称和密码。页面只监听 Mac 的回环接口，配置写到开发板的 NVS 后会关闭。设备把这次写入的证书作为 HTTPS 信任锚，局域网接口仍要求设备令牌。
+
+屏幕显示 **Wi-Fi ready** 后，USB 数据桥不再参与。用充电宝或 USB 电源独立供电，点 **Sessions**、选会话、按住 **Hold to talk** 说话。转写进入草稿，点 **Send** 后才提交。设备通过 Wi-Fi 刷新回复，也可点 **Refresh**。连接断开会自动重连；发送状态不明时可刷新核对。Mac 保持运行，当前只支持同一局域网。Mac 地址或证书变化时，更新工作站配置再通过 USB 重新配网；串口 `wifi-reset` 清除配网并回到 USB 模式。
+
+#### 用手机配置或修改 Wi-Fi
+
+未保存网络的设备首次开机进入配网。之后点设备上的 **Wi-Fi** 可再次打开。用手机相机扫屏幕上的二维码加入 `MageAI-xxxx`，也可以手动输入屏幕上的临时密码。配网热点用 WPA2 保护网页提交的网络密码。成功后、点 **Cancel** 或开启 5 分钟未完成时，配网热点关闭。系统可能自动弹出配网页，没弹时用浏览器打开 `http://192.168.4.1`。
+
+页面列出开发板扫描到的附近 2.4 GHz 网络，也可手填 SSID。设备拿到新网络的 IP 后才保存。密码有误或热点未打开时可以重试，退出配网会恢复原网络。配网页只修改 Wi-Fi 凭据，工作站绑定保留。未绑定工作站的新设备仍需要完成一次工作站绑定。
+
+「已保存网络」列出设备最近成功连接的三个网络。再次使用时选名称即可，页面不会显示保存的密码。热点密码换了就用手填表单重新连接一次。`wifi-reset` 同时清除已保存的网络和工作站绑定。
+
+另一台手机已开启的 2.4 GHz 热点可以点「重新扫描」并从列表直接选择。若用提供热点的同一台手机配网，点「用这台手机开热点」并填写名称和密码，提交后退出 MageAI 热点，再打开个人热点并开启「最大兼容性」。开发板会尝试连接最多 60 秒。板子换网络后，当前局域网版仍要求 Mac 在同一网络，且已绑定的 Mac 地址可达。
+
+#### 通过公网中继连接工作站
+
+新版 ES3C40P 和义星 Y2 可通过设备码绑定电脑。两端各自能上网后，在设备上点「设置 → 工作站 → 显示配对码」，并在电脑客户端的「设备」页输入屏幕上的 8 位码。设备可以连手机热点，电脑可以连其他网络。设备保存绑定后会自动重启，再通过加密中继连接电脑。
+
+在联调环境也可以导入工作站导出的中继配对文件。用 USB 把配对文件写到板子，再给板子选一个能上网的 Wi-Fi 或 2.4 GHz 手机热点。
+
+```sh
+python tools/provision_relay.py /dev/cu.usbmodemXXXX /private/path/device-pairing.json
+```
+
+配置后，设备先通过 HTTPS 查询中继位置，再在 WebSocket 上校验配对时保存的工作站公钥。会话请求和回复通过端到端加密传输，录音通过 HTTPS 直达 Studio。串口 `info` 可查看 Wi-Fi IP 及中继连接状态。要恢复局域网连接，使用同一个工具加 `--clear` 移除中继配对，然后让板子与 Mac 连到同一网络。
+
+设备在按住按钮期间逐帧编码 16 kHz 单声道 Opus，并通过 HTTPS 上传到 Studio。松手后设备发送结束标记，Studio 识别并返回草稿。
+
+真机使用手机热点、Mac 使用原 Wi-Fi 时，已通过公网中继验证会话读取、文字发送、显示回复和停止任务。新版 Opus 链路也通过了真人录音测试，设备正确显示草稿，用户确认后收到 Codex 回复。
+
+### 中文字库
+
+屏幕文字使用从 [Noto Sans CJK SC 2.004](https://github.com/notofonts/noto-cjk/releases/tag/Sans2.004) 生成的 11、14 和 17 px 字库，覆盖基本汉字、扩展 A 和常用标点。会话名称、历史和转写草稿共用字库。字体许可证见 [SIL OFL 1.1](main/fonts/NotoSansCJK-OFL.txt)。源字体版权为 © 2014–2021 Adobe。
+
+需要重生成时，下载该版本的 `NotoSansCJKsc-Regular.otf`，运行 `tools/build_cjk_font.sh /path/to/NotoSansCJKsc-Regular.otf`。官方 OTA 配置为每个应用槽保留 7 MiB。旧分区迁移可在网页刷机时备份后操作。
+
+## 义星 Y2 屏幕板
+
+义星 Y2 使用 ST7789 240 × 320 屏幕、FT6336 触控和数字 I²S 麦克风。使用 ESP-IDF v5.5.2 在仓库根目录单独构建。把示例中的 `COM3` 换成这块 Y2 实际的 USB 串口。
+
+```powershell
+$defaults = 'sdkconfig.defaults;sdkconfig.s3-16mb;sdkconfig.es3c40p;sdkconfig.yixing-y2'
+idf.py -B build-yixing-y2 -D "SDKCONFIG=$PWD/build-yixing-y2/sdkconfig" -D "SDKCONFIG_DEFAULTS=$defaults" build
+idf.py -B build-yixing-y2 -D "SDKCONFIG=$PWD/build-yixing-y2/sdkconfig" -D "SDKCONFIG_DEFAULTS=$defaults" -p COM3 flash
+```
+
+Y2 启动时会保持电池供电。短按电源键切换屏幕，长按约 2 秒释放电源自锁。顶栏每 15 秒采样一次电池电压。充电时显示闪电，结束充电后等电压稳定再恢复估算百分比。估算到原先的 0% 档时显示「电量低」。串口 `info` 显示 `Yixing Y2`，并在有有效读数时返回 `batteryMillivolts`、`batteryPercent` 和 `charging`。`mic-test` 可检查一秒录音的采样数和幅度。`python tools/screen_snapshot.py COM3 y2.png` 可抓取 240 × 320 的界面。
+
+Y2 默认在 30 秒无触控操作后关闭屏幕，ES3C40P 默认为 1 分钟。在「设置 → 自动息屏」可选 30 秒、1 分钟、2 分钟、5 分钟或保持亮屏，重启后保留所选时间。息屏后触摸屏幕即可唤醒，第一次触摸只负责唤醒。Y2 也可以短按电源键唤醒。Y2 息屏后暂停会话和回执轮询，亮屏后同步当前的会话、用量、工作站或应用市场页面。亮屏的会话可以继续追踪正在进行的回复和待确认回执。Wi-Fi 保持连接，设备端倒计时结束会亮屏提示。串口 `info` 可读取 `screenAwake` 和 `screenIdleSeconds`。
+
+## 联调
+
+Y2 和 ES3C40P 的对话页会显示 Markdown 标题、粗体、列表、引用、行内代码和代码块。表格会按数据行展开，每个字段单独显示，便于在小屏幕上纵向阅读。纯文本消息保留原来的显示方式。
+
+### Studio 服务端转写和应用市场
+
+Y2 的应用市场从 `https://aistudio.gadgetlabs.cn` 读取已上架应用。页面和计时器应用可安装到设备，从「已安装」打开或卸载。
+
+使用设备屏幕上的配对码绑定工作站后，Studio 自动开通转写。录音时通过 Wi-Fi 上传 Opus 帧，由服务器上的常驻 SenseVoice 模型识别。会话详情按住录音、松手显示草稿，会话查询和提交使用现有 Codex 中继连接。
+
+「语音速记」点一次开始录音，再点一次结束。设备每录约 6 秒提交一段音频，等待结果时继续录音，识别结果返回后追加到草稿。单次录音最多 60 分钟，草稿最多 64 KiB。ES3C40P 插入 microSD 卡后可将草稿保存为 `MageAI-Notes` 目录中的 UTF-8 文本，并断网查看或删除历史。义星 Y2 可录音和查看本次草稿，保存历史需要带卡槽的设备。语音速记可在工作站退出时使用。
+
+串口桥接用于开发联调，使用前需运行与固件协议匹配的本机设备服务，并配置一条测试会话。
+
+在加载了 ESP-IDF 环境的终端里设置与 Orca 匹配的 `MAGEAI_DEVICE_TOKEN` 和 `MAGEAI_DEVICE_PORT`，然后运行：
+
+```sh
+python tools/usb_bridge.py /dev/cu.usbmodemXXXX
+```
+
+1. 输入 `ping` 确认设备回应 `pong`，再输入 `list` 查看授权会话。
+2. 输入 `open <设备会话 ID>` 读取历史。输入 `draft <测试文本>` 后，设备返回 `draft-ready`。此时可用 `discard` 放弃。
+3. 输入 `confirm` 发送。用 `history` 刷新回复和状态，任务仍在执行时可以输入 `cancel`。发送中掉线后，用 `receipt <请求 ID>` 核对。原请求 ID 会在发送前打印到终端，桥接端不会自动重发。
+
+通用配置使用 USB 和串口文本。ES3C40P 配置在同一串口链路上提供屏幕、触控和语音。
+
+## 验证记录
+
+2026-11-10 用 ESP-IDF v5.5.2 编译通过原生 USB 和 UART 两套配置。UART 镜像在 Espressif QEMU 中连接本机 Orca 的专用测试会话，实测读会话与历史、草稿丢弃、确认后只提交一次、查回执和收回 Codex 回复。
+
+同日在 ESP32-S3 v0.2、16 MB Flash、8 MB PSRAM 开发板上通过原生 USB 烧录。烧录前读取并校验了完整 16 MB 原 Flash 备份。通过串口实测启动、会话列表和历史、确认一次只提交一条指令、查询回执、收回 Codex 回复和取消运行中的任务。串口桥接采用逐条确认，避免历史消息成批发送时挤满接收缓冲。
+
+ES3C40P 真机验收通过了左右显示方向、点击 Sessions 选会话、按住录音以及中文离线转写回到草稿。ES8311 的 ASDOUT 接到 GPIO6。用板载麦克风录到的测试语句经 USB 交给 Mac，转写后没有自动进入 Codex 会话。首次语音测试识别到主要内容，个别字仍有偏差。
+
+ES3C40P 性能调试可用串口 `screen-bench`，测量连续 8 次全屏重绘。2026-11-10 在同一块板上各跑 3 轮取中位数。SPI 从 20 MHz 提升至 40 MHz，DMA 双缓冲从 24 行增至 48 行，触控读取间隔缩短至 12 ms，历史改为整批提交。全屏重绘由 145.3 ms/帧降至 78.4 ms/帧。通过 USB 刷新同一份历史并等设备可处理下一条命令，由 1,671 ms 降至 168 ms。全屏重绘数据不等同于局部滚动的帧率。
+
+草稿保存在设备运行内存中。打开同一个会话或刷新历史会保留草稿。ES3C40P 上有草稿时，先处理原会话的草稿，再切换到另一个会话。部分 Mac 的 USB 串口在关闭并重开时会重启设备，联调显示草稿时保持同一个串口连接。
+
+同一块板的第二轮优化将 DMA 双缓冲增至 64 行，启用性能编译，并将中文字库提高至 18 px、4 位灰阶。全屏重绘降至 69.3 ms/帧，刷新同一份历史降至 153 ms。显示 SPI 仍为 40 MHz。
+
+紧凑版将正文调整为 16 px，并继续使用 4 位抗锯齿。「你」「助手」放在消息正文同一行，草稿区域也略收紧。ES3C40P 真机测得全屏重绘 69.9 ms/帧、刷新同一份历史 154 ms。
+
+2026-11-10 在 ES3C40P 真机验证了同一 Wi-Fi 上的 DHCP、证书验证后的 HTTPS 请求、会话列表、历史、确认后单次提交、回执和自动刷新 Codex 回复。自动验收时 USB 仅提供电源和诊断，USB 数据桥处于关闭状态。Mac 端另外用测试 PCM 验证了经同一 HTTPS 接口返回中文离线转写。
+
+随后拔掉连 Mac 的 USB，改用独立电源。Mac 观测到开发板仍在访问局域网 HTTPS，用户在设备上完成触屏选会话、按住录音、确认发送，并看到无线返回的回复。
+
+扫码版已烧录到 ES3C40P。真机验证了临时热点启动、取消后关停，以及恢复原 Wi-Fi 连接。二维码入网和不同手机热点的扫描结果需用手机复测。
+
+ES3C40P 连接轻量工作站时，实测使用原 Wi-Fi 读取 Codex 旧会话。板载麦克风采集 Mac 播放的「请回复板子测试成功」，本地转写草稿保持在设备上，确认后才提交，设备收到「板子测试成功。」和 `completed`。用串口诊断触发与触屏按钮共用的固件命令，两次取消都收到 `cancelled`，分别覆盖发送尚在等待回执和 Codex 已开始执行。请求和回复均通过 Wi-Fi HTTPS。
+
+同日完成触屏验收。现场选中旧会话，用板载麦克风录音，在屏幕上确认发送。工作站收到指令并返回回复和完成状态。随后现场发送「从一数到8000」，在执行中点 Stop。开发板显示 `cancelled`，工作站也记录到该回合的 `interrupted`。现场转写有过同音字误识，重录后得到可用的草稿。
+
+2026-11-11 烧录新版工作台。开发板通过原 Wi-Fi 自动取得真实 Codex 配额和会话状态。串口诊断验证了板载麦克风采音，并用与触屏共用的固件命令提交普通选项。开发板收到真实 Codex 回合继续后的回复及完成状态。Mac 本地管理页另外用真实命令审批验证了取消，设备凭据无法访问 Mac 审批接口。新版界面的实际触屏点按、14 px 可读性和录音时延留待现场核对。
+
+同日按界面原型重做设备端，重新抓取并检查了 ES3C40P 的 320 × 480 首页、会话、草稿和普通选项画面。首页连续刷新真实数据三次，随后通过原 Wi-Fi 完成发送、点选和接收 Codex 回复。增加界面任务的栈空间，TLS 缓冲改用板载 PSRAM。调试时可在 ESP-IDF 的 Python 环境中运行 `python tools/screen_snapshot.py /dev/cu.usbmodem101 screen.png` 保存当前 LVGL 主屏。
+## 固件发布与升级
+
+在 [MageAI Studio 固件升级](https://aistudio.gadgetlabs.cn/firmware) 通过 USB 备份和刷机。ES3C40P 与 Y2 使用各自的签名发布包。USB 包初始化两个 7 MiB 应用槽和 OTA 数据，并保留原地址的 NVS 与 PHY 分区。设备端在「设置 → 关于与更新」查询并安装新版本。
+
+在 ESP-IDF 5.5.2 环境构建。示例为 ES3C40P，构建 Y2 时在末尾的 `sdkconfig.ota` 前加上 `sdkconfig.yixing-y2`，并换一个构建目录。
+
+```powershell
+$defaults = 'sdkconfig.defaults;sdkconfig.s3-16mb;sdkconfig.es3c40p;sdkconfig.ota'
+idf.py -B build-ota-es3c40p -D "SDKCONFIG=$PWD/build-ota-es3c40p/sdkconfig" -D "SDKCONFIG_DEFAULTS=$defaults" -D "MAGEAI_RELEASE_VERSION=1.0.23" build
+python tools/package_firmware.py build-ota-es3c40p <发布目录> --idf "$env:IDF_PATH" --key <签名私钥路径>
+```
+
+打包工具从应用镜像读取版本并校验板型、分区、写入地址和容量。签名清单绑定板型、版本和文件摘要，发布电脑保存私钥，现有固件和刷机页面内置可信公钥。设备分段下载到空闲槽，传输中断时从当前分段已收到的位置继续，校验整包后才切换启动分区。启动自检确认屏幕、麦克风与 Wi-Fi 初始化。
+
+每次发布 OTA 时，将实际构建的固件源代码提交到 `main`，为同一提交打上 `v<版本号>` 标签，并在 GitHub Releases 上发布源码。构建官方镜像时使用该标签、上述 ESP-IDF 版本和仓库里的依赖锁文件。签名私钥保存在发布机，仓库内置的是验证公钥。
+
+## 开源许可证
+
+项目自有固件源码使用 [Apache License 2.0](LICENSE)。[MD4C](main/third_party/md4c/LICENSE.md)、[stb_image](main/vendor/stb_image.h) 和 [Noto Sans CJK](main/fonts/NotoSansCJK-OFL.txt)、[Geist](main/fonts/Geist-OFL.txt) 保留各自许可。ESP-IDF 管理的依赖由组件管理器按 `dependencies.lock` 下载，遵循各自的许可。Espressif 音频编解码组件的许可要求与 Espressif 产品配合使用。

@@ -1,0 +1,3 @@
+#pragma once
+
+#define MAGEAI_OTA_PUBLIC_KEY "b423e8dbe98da1266d50d6d75688f16e69bc785ef92bd966778d750e0c4699e6"

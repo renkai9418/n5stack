@@ -1,0 +1,1671 @@
+#include <fcntl.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "cJSON.h"
+#include "esp_app_desc.h"
+#include "esp_chip_info.h"
+#include "esp_err.h"
+#include "esp_system.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "sdkconfig.h"
+
+#if CONFIG_MAGEAI_YIXING_Y2
+#include "driver/gpio.h"
+#endif
+
+#if CONFIG_MAGEAI_DISPLAY_BOARD
+#include "es3c40p.h"
+#include "es3c40p_wifi.h"
+#include "es3c40p_relay.h"
+#include "mageai_pairing.h"
+#if CONFIG_MAGEAI_OTA_UPDATES
+#include "mageai_ota.h"
+#endif
+#include <sys/time.h>
+#include "esp_random.h"
+#include "esp_timer.h"
+#include "esp_heap_caps.h"
+#include "freertos/queue.h"
+#include "mbedtls/base64.h"
+#endif
+
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+#include "driver/usb_serial_jtag.h"
+#include "driver/usb_serial_jtag_vfs.h"
+#else
+#include "driver/uart.h"
+#include "driver/uart_vfs.h"
+#endif
+
+#define FRAME_PREFIX "@mageai "
+#define INPUT_CAPACITY 2048
+#define DRAFT_CAPACITY 1024
+#define SESSION_ID_LENGTH 32
+struct board_voice_stream;
+
+static char input[INPUT_CAPACITY];
+static char draft[DRAFT_CAPACITY];
+static char session[SESSION_ID_LENGTH + 1];
+static uint32_t next_request = 1;
+static uint32_t waiting_for;
+
+#if CONFIG_MAGEAI_DISPLAY_BOARD
+typedef struct {
+    int16_t *pcm;
+    size_t bytes;
+    esp_err_t error;
+    bool diagnostic;
+    bool streamed;
+} recording_result_t;
+
+typedef struct {
+    char *line;
+    int64_t at_us;
+} screen_command_t;
+
+static QueueHandle_t screen_commands;
+static QueueHandle_t recording_results;
+static bool screen_ready;
+static bool microphone_ready;
+static bool wifi_initialized;
+static bool capture_active;
+static bool studio_transcript_pending;
+static bool studio_voice_only;
+static bool note_active;
+static bool note_interrupted;
+static atomic_uint note_segments;
+static int64_t studio_record_released;
+static cJSON *studio_metrics;
+static int64_t studio_metrics_received;
+static int64_t studio_metrics_release;
+static bool waiting_transcript;
+static uint8_t *audio_pcm;
+static size_t audio_size;
+static size_t audio_offset;
+static unsigned char audio_base64[1025];
+static TickType_t waiting_since;
+static TickType_t waiting_limit;
+static bool waiting_mutation;
+static bool waiting_wifi;
+static bool waiting_wifi_send;
+static bool waiting_stop;
+static bool waiting_choice;
+static bool waiting_wifi_poll;
+static const char *deferred_wifi_command;
+static char deferred_wifi_session[SESSION_ID_LENGTH + 6];
+#define CHOICE_COMMAND_CAPACITY (BOARD_ANSWER_MAX_BYTES + 34)
+static char deferred_wifi_choice[CHOICE_COMMAND_CAPACITY];
+static bool answer_recording;
+static bool last_wifi_online;
+static bool showing_history;
+static bool waiting_view;
+static char waiting_session[SESSION_ID_LENGTH + 1];
+static char receipt_session[SESSION_ID_LENGTH + 1];
+static char receipt_request[47];
+static TickType_t last_receipt_check;
+static unsigned receipt_checks;
+static bool monitor_history;
+static TickType_t monitor_started;
+static TickType_t last_poll;
+static char pairing_id[25];
+static char pairing_code[7];
+static TickType_t pairing_started;
+static unsigned pairing_attempts;
+static bool online_pairing;
+
+static void release_audio(void)
+{
+    free(audio_pcm);
+    audio_pcm = NULL;
+    audio_size = 0;
+    audio_offset = 0;
+}
+
+static bool post_screen_command(const char *command)
+{
+    if (strlen(command) >= CHOICE_COMMAND_CAPACITY) return false;
+    screen_command_t input = {.at_us = esp_timer_get_time(), .line = strdup(command)};
+    if (!input.line) return false;
+    if (xQueueSend(screen_commands, &input, 0) == pdTRUE) return true;
+    free(input.line);
+    return false;
+}
+
+static void post_recording(int16_t *pcm, size_t bytes, esp_err_t error, bool diagnostic, bool streamed)
+{
+    recording_result_t result = {
+        .pcm = pcm, .bytes = bytes, .error = error, .diagnostic = diagnostic, .streamed = streamed,
+    };
+    if (xQueueSend(recording_results, &result, 0) != pdTRUE) {
+        free(pcm);
+    }
+}
+
+static bool submit_note_segment(board_voice_stream_t *stream)
+{
+    atomic_fetch_add(&note_segments, 1);
+    if (board_studio_transcribe_note(stream)) return true;
+    atomic_fetch_sub(&note_segments, 1);
+    return false;
+}
+#endif
+
+static void write_frame(cJSON *frame)
+{
+#if CONFIG_MAGEAI_DISPLAY_BOARD && CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+    if (!usb_serial_jtag_is_connected()) {
+        cJSON_Delete(frame);
+        return;
+    }
+#endif
+    char *line = cJSON_PrintUnformatted(frame);
+    if (line) {
+        printf(FRAME_PREFIX "%s\n", line);
+        fflush(stdout);
+        cJSON_free(line);
+    }
+    cJSON_Delete(frame);
+}
+
+static void status(const char *name, const char *detail)
+{
+    cJSON *frame = cJSON_CreateObject();
+    cJSON_AddStringToObject(frame, "type", "status");
+    cJSON_AddStringToObject(frame, "status", name);
+    if (detail) {
+        cJSON_AddStringToObject(frame, "detail", detail);
+    }
+    write_frame(frame);
+#if CONFIG_MAGEAI_DISPLAY_BOARD
+    board_screen_status(name, detail);
+#endif
+}
+
+static void info(void)
+{
+    esp_chip_info_t chip;
+    esp_chip_info(&chip);
+    cJSON *frame = cJSON_CreateObject();
+    cJSON_AddStringToObject(frame, "type", "info");
+    cJSON_AddStringToObject(frame, "firmware", "mageai-devboard");
+    cJSON_AddNumberToObject(frame, "protocol", 1);
+    cJSON_AddStringToObject(frame, "target", CONFIG_IDF_TARGET);
+    cJSON_AddStringToObject(frame, "idf", esp_get_idf_version());
+    cJSON_AddNumberToObject(frame, "cores", chip.cores);
+    cJSON_AddNumberToObject(frame, "revision", chip.revision);
+#if CONFIG_MAGEAI_DISPLAY_BOARD
+    cJSON_AddStringToObject(frame, "board", BOARD_NAME);
+    cJSON_AddStringToObject(frame, "version", esp_app_get_description()->version);
+#if CONFIG_MAGEAI_OTA_UPDATES
+    cJSON_AddBoolToObject(frame, "ota", true);
+    const mageai_ota_status_t ota = mageai_ota_status();
+    cJSON_AddNumberToObject(frame, "otaState", ota.state);
+    cJSON_AddNumberToObject(frame, "otaPercent", ota.percent);
+#endif
+    const int battery_percent = board_battery_percent();
+    const int battery_mv = board_battery_millivolts();
+    if (battery_percent >= 0) cJSON_AddNumberToObject(frame, "batteryPercent", battery_percent);
+    if (battery_mv >= 0) cJSON_AddNumberToObject(frame, "batteryMillivolts", battery_mv);
+#if CONFIG_MAGEAI_YIXING_Y2
+    const int charging = board_y2_charging_state();
+    if (charging >= 0) cJSON_AddBoolToObject(frame, "charging", charging > 0);
+#endif
+    cJSON_AddBoolToObject(frame, "screenTouch", screen_ready);
+    if (screen_ready) {
+        bool awake = false;
+        uint16_t seconds = 0;
+        board_screen_idle_status(&awake, &seconds);
+        cJSON_AddBoolToObject(frame, "screenAwake", awake);
+        cJSON_AddNumberToObject(frame, "screenIdleSeconds", seconds);
+    }
+    cJSON_AddBoolToObject(frame, "microphone", microphone_ready);
+    cJSON_AddBoolToObject(frame, "wifiConfigured", board_wifi_configured());
+    cJSON_AddBoolToObject(frame, "wifiOnline", board_wifi_online());
+    cJSON_AddBoolToObject(frame, "relayConfigured", board_relay_configured());
+    cJSON_AddBoolToObject(frame, "relayConnected", board_relay_connected());
+    cJSON_AddBoolToObject(frame, "studioVoiceConfigured", board_studio_voice_configured());
+    char ip[16];
+    if (board_wifi_ip(ip, sizeof(ip))) cJSON_AddStringToObject(frame, "wifiIp", ip);
+    cJSON_AddNumberToObject(frame, "knownNetworks", board_wifi_known_count());
+#endif
+    write_frame(frame);
+}
+
+static bool session_id_valid(const char *id)
+{
+    return strlen(id) == SESSION_ID_LENGTH &&
+           strspn(id, "0123456789abcdef") == SESSION_ID_LENGTH;
+}
+
+static bool request_audio(const char *action, const char *text, uint8_t *pcm, size_t bytes,
+    bool quiet, struct board_voice_stream *stream)
+{
+#if CONFIG_MAGEAI_DISPLAY_BOARD
+    if (board_wifi_setup_active()) {
+        if (!quiet) status("busy", "Finish Wi-Fi setup first");
+        return false;
+    }
+    if (capture_active && !stream) {
+        status("busy", "Release the recording button first.");
+        return false;
+    }
+#endif
+    if (waiting_for) {
+        status("busy", "Wait for the workstation, or use link-reset after a disconnect.");
+        return false;
+    }
+    if (!session[0] && strcmp(action, "list") != 0 && strcmp(action, "transcribe") != 0) {
+        status("select-session", NULL);
+        return false;
+    }
+    uint32_t id = next_request++;
+    if (next_request == 0) {
+        next_request = 1;
+    }
+#if CONFIG_MAGEAI_DISPLAY_BOARD
+    waiting_wifi = board_wifi_configured();
+    waiting_wifi_send = waiting_wifi && !strcmp(action, "send");
+    if (waiting_wifi && !board_wifi_submit(id, action, session, text, pcm, bytes, stream)) {
+        if (!quiet) {
+            status("wifi-unavailable", board_wifi_online() ? "Wi-Fi request busy" : "Wi-Fi offline");
+        }
+        return false;
+    }
+    waiting_wifi_poll = waiting_wifi && quiet;
+    waiting_view = !strcmp(action, "list") || !strcmp(action, "history") ||
+        !strcmp(action, "ping") || !strcmp(action, "receipt");
+    strlcpy(waiting_session, session, sizeof(waiting_session));
+    waiting_transcript = strcmp(action, "transcribe") == 0;
+    waiting_stop = strcmp(action, "cancel") == 0;
+    waiting_choice = strcmp(action, "choice") == 0;
+    waiting_mutation = strcmp(action, "send") == 0 || strcmp(action, "cancel") == 0 ||
+        strcmp(action, "choice") == 0;
+    waiting_since = xTaskGetTickCount();
+    waiting_limit = pdMS_TO_TICKS(waiting_wifi ?
+        (board_relay_configured() ? (waiting_transcript ? 130000 : 80000) : 60000) :
+        strcmp(action, "list") == 0 ? 6000 : 40000);
+    if (!stream) board_screen_request(action, waiting_wifi, quiet, session);
+    if (waiting_wifi) {
+        waiting_for = id;
+        return true;
+    }
+    audio_pcm = pcm;
+    audio_size = bytes;
+#else
+    (void)pcm;
+    (void)bytes;
+    (void)quiet;
+    (void)stream;
+#endif
+    cJSON *frame = cJSON_CreateObject();
+    cJSON_AddStringToObject(frame, "type", "request");
+    cJSON_AddNumberToObject(frame, "seq", id);
+    cJSON_AddStringToObject(frame, "action", action);
+    if (session[0]) {
+        cJSON_AddStringToObject(frame, "session", session);
+    }
+    if (text) {
+        cJSON_AddStringToObject(frame, "text", text);
+    }
+    waiting_for = id;
+    write_frame(frame);
+    return true;
+}
+
+static bool request(const char *action, const char *text)
+{
+    return request_audio(action, text, NULL, 0, false, NULL);
+}
+
+#if CONFIG_MAGEAI_DISPLAY_BOARD
+static void navigate(const char *id)
+{
+    if (capture_active || studio_transcript_pending ||
+        deferred_wifi_command || deferred_wifi_choice[0] || (waiting_for && !waiting_view)) {
+        status("busy", "请等当前操作结束。");
+        return;
+    }
+    const bool history = id && id[0];
+    if (history && session[0] && strcmp(session, id) && draft[0]) {
+        status("busy", "请先回到原会话处理草稿。");
+        return;
+    }
+    if (history && strcmp(session, id)) {
+        strlcpy(session, id, sizeof(session));
+        monitor_history = false;
+    }
+    if (!history && !draft[0]) session[0] = '\0';
+    showing_history = history;
+    if (history && !strcmp(session, receipt_session)) receipt_checks = 0;
+    board_screen_navigate(history ? session : NULL);
+    if (history) board_studio_warm_voice();
+    const char *action = history ? "history" : "list";
+    if (waiting_for) {
+        strlcpy(deferred_wifi_session, action, sizeof(deferred_wifi_session));
+    } else {
+        last_poll = xTaskGetTickCount();
+        request_audio(action, NULL, NULL, 0, true, NULL);
+    }
+}
+
+static void end_pairing(void)
+{
+    if (!pairing_id[0] && !online_pairing) return;
+    if (online_pairing) mageai_pairing_cancel();
+    online_pairing = false;
+    pairing_id[0] = '\0';
+    memset(pairing_code, 0, sizeof(pairing_code));
+    board_screen_pairing(NULL);
+}
+
+static bool pairing_active(void)
+{
+    return online_pairing || pairing_id[0];
+}
+
+static void begin_online_pairing(void)
+{
+    if (!board_wifi_online() || board_wifi_setup_active()) {
+        status("pair-needs-wifi", NULL);
+        return;
+    }
+    if (pairing_active() || capture_active || studio_transcript_pending ||
+        (waiting_for && !waiting_wifi_poll) || !mageai_pairing_start()) {
+        status("pair-busy", NULL);
+        return;
+    }
+    online_pairing = true;
+    board_screen_pairing("");
+}
+
+static void poll_online_pairing(void)
+{
+    mageai_pairing_result_t result;
+    if (!mageai_pairing_take(&result)) return;
+    if (online_pairing) {
+        if (result.event == MAGEAI_PAIRING_CODE) {
+            board_screen_pairing(result.code);
+        } else {
+            end_pairing();
+            if (result.event == MAGEAI_PAIRING_PROFILE) {
+                const esp_err_t err = board_relay_store(result.profile);
+                status(err == ESP_OK ? "pair-complete" : "pair-write-failed", NULL);
+                if (err == ESP_OK) {
+                    vTaskDelay(pdMS_TO_TICKS(150));
+                    esp_restart();
+                }
+            } else {
+                status(result.event == MAGEAI_PAIRING_EXPIRED ? "pair-expired" : "pair-service-unavailable", NULL);
+            }
+        }
+    }
+    cJSON_Delete(result.profile);
+}
+
+static void begin_pairing(void)
+{
+    if (!board_wifi_has_network()) {
+        status("pair-needs-wifi", NULL);
+        return;
+    }
+    if (online_pairing || capture_active || board_wifi_setup_active() || (waiting_for && !waiting_wifi_poll)) {
+        status("pair-busy", NULL);
+        return;
+    }
+    if (!pairing_id[0]) {
+        uint8_t random[12];
+        esp_fill_random(random, sizeof(random));
+        for (size_t i = 0; i < sizeof(random); ++i) {
+            snprintf(pairing_id + i * 2, 3, "%02x", (unsigned)random[i]);
+        }
+        snprintf(pairing_code, sizeof(pairing_code), "%06lu", (unsigned long)(esp_random() % 1000000));
+        pairing_started = xTaskGetTickCount();
+        pairing_attempts = 0;
+        board_screen_pairing(pairing_code);
+    }
+    cJSON *reply = cJSON_CreateObject();
+    if (!reply) return;
+    cJSON_AddStringToObject(reply, "type", "pair-challenge");
+    cJSON_AddStringToObject(reply, "id", pairing_id);
+    cJSON_AddStringToObject(reply, "board", BOARD_NAME);
+    write_frame(reply);
+}
+
+static void commit_pairing(const cJSON *frame)
+{
+    const cJSON *id = cJSON_GetObjectItemCaseSensitive(frame, "id");
+    const cJSON *code = cJSON_GetObjectItemCaseSensitive(frame, "code");
+    if (!pairing_id[0] || xTaskGetTickCount() - pairing_started >= pdMS_TO_TICKS(120000) ||
+        !cJSON_IsString(id) || strcmp(id->valuestring, pairing_id)) {
+        status("pair-expired", NULL);
+        return;
+    }
+    if (!cJSON_IsString(code) || strcmp(code->valuestring, pairing_code)) {
+        if (++pairing_attempts >= 3) end_pairing();
+        status(pairing_id[0] ? "pair-code-mismatch" : "pair-expired", NULL);
+        return;
+    }
+    esp_err_t err = board_wifi_bind(frame);
+    if (err != ESP_OK) {
+        status("pair-write-failed", NULL);
+        return;
+    }
+    end_pairing();
+    status("pair-complete", NULL);
+    vTaskDelay(pdMS_TO_TICKS(150));
+    esp_restart();
+}
+
+#define SCREEN_CHUNK_BYTES 576
+#define SCREEN_BATCH_CHUNKS 20
+
+static uint8_t *screen_pixels;
+static size_t screen_bytes;
+static size_t screen_raw_bytes;
+static unsigned screen_id;
+
+static void release_screen_snapshot(void)
+{
+    free(screen_pixels);
+    screen_pixels = NULL;
+    screen_bytes = 0;
+    screen_raw_bytes = 0;
+    screen_id = 0;
+}
+
+static size_t repeated_pixels(const uint8_t *pixels, size_t index, size_t count)
+{
+    size_t run = 1;
+    while (run < 128 && index + run < count &&
+           pixels[index * 2] == pixels[(index + run) * 2] &&
+           pixels[index * 2 + 1] == pixels[(index + run) * 2 + 1]) ++run;
+    return run;
+}
+
+static uint8_t *pack_screen(const uint8_t *pixels, size_t bytes, size_t *packed)
+{
+    uint8_t *output = heap_caps_malloc(bytes + bytes / 256 + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!output) return NULL;
+    const size_t count = bytes / 2;
+    size_t index = 0, used = 0;
+    while (index < count) {
+        const size_t run = repeated_pixels(pixels, index, count);
+        if (run >= 2) {
+            output[used++] = 0x80 | (uint8_t)(run - 1);
+            output[used++] = pixels[index * 2];
+            output[used++] = pixels[index * 2 + 1];
+            index += run;
+        } else {
+            const size_t start = index++;
+            while (index - start < 128 && index < count &&
+                   repeated_pixels(pixels, index, count) == 1) ++index;
+            const size_t literal = index - start;
+            output[used++] = (uint8_t)(literal - 1);
+            memcpy(output + used, pixels + start * 2, literal * 2);
+            used += literal * 2;
+        }
+    }
+    *packed = used;
+    return output;
+}
+
+static void prepare_screen_snapshot(unsigned id)
+{
+    if (capture_active) {
+        status("snapshot-busy", NULL);
+        return;
+    }
+    if (!screen_pixels || id != screen_id) {
+        release_screen_snapshot();
+        uint8_t *pixels = board_screen_snapshot(&screen_raw_bytes);
+        if (!pixels) {
+            status("snapshot-failed", NULL);
+            return;
+        }
+        screen_pixels = pack_screen(pixels, screen_raw_bytes, &screen_bytes);
+        free(pixels);
+        if (!screen_pixels) {
+            status("snapshot-failed", NULL);
+            return;
+        }
+        screen_id = id;
+    }
+    cJSON *frame = cJSON_CreateObject();
+    if (!frame) return;
+    cJSON_AddStringToObject(frame, "type", "screen-snapshot");
+    cJSON_AddNumberToObject(frame, "snapshot", screen_id);
+    cJSON_AddNumberToObject(frame, "width", BOARD_SCREEN_WIDTH);
+    cJSON_AddNumberToObject(frame, "height", BOARD_SCREEN_HEIGHT);
+    cJSON_AddNumberToObject(frame, "bytes", screen_raw_bytes);
+    cJSON_AddNumberToObject(frame, "packed", screen_bytes);
+    cJSON_AddNumberToObject(frame, "chunk", SCREEN_CHUNK_BYTES);
+    write_frame(frame);
+}
+
+static void send_screen_chunks(unsigned id, unsigned start)
+{
+    if (!screen_pixels || id != screen_id || start >= screen_bytes || start % SCREEN_CHUNK_BYTES) return;
+    const size_t limit = (size_t)start + SCREEN_CHUNK_BYTES * SCREEN_BATCH_CHUNKS;
+    for (size_t offset = start; offset < screen_bytes && offset < limit; offset += SCREEN_CHUNK_BYTES) {
+        const size_t remaining = screen_bytes - offset;
+        size_t encoded = 0;
+        if (mbedtls_base64_encode(audio_base64, sizeof(audio_base64), &encoded,
+                screen_pixels + offset, remaining < SCREEN_CHUNK_BYTES ? remaining : SCREEN_CHUNK_BYTES) != 0) break;
+        audio_base64[encoded] = '\0';
+        cJSON *frame = cJSON_CreateObject();
+        if (!frame) break;
+        cJSON_AddStringToObject(frame, "type", "screen-pixels");
+        cJSON_AddNumberToObject(frame, "snapshot", screen_id);
+        cJSON_AddNumberToObject(frame, "offset", offset);
+        cJSON_AddStringToObject(frame, "data", (const char *)audio_base64);
+        write_frame(frame);
+        vTaskDelay(1);
+    }
+    cJSON *done = cJSON_CreateObject();
+    if (!done) return;
+    cJSON_AddStringToObject(done, "type", "screen-batch");
+    cJSON_AddNumberToObject(done, "snapshot", screen_id);
+    cJSON_AddNumberToObject(done, "start", start);
+    write_frame(done);
+}
+#endif
+
+static void command(const char *line)
+{
+#if CONFIG_MAGEAI_DISPLAY_BOARD
+    if (!strncmp(line, "ui-", 3) && board_screen_command(line)) return;
+    if (!strncmp(line, "studio-catalog ", 15)) {
+        unsigned before = 0;
+        if (sscanf(line + 15, "%u", &before) != 1 || !board_studio_catalog(before)) status("studio-unavailable", NULL);
+        return;
+    }
+    if (!strncmp(line, "studio-app ", 11)) {
+        if (!board_studio_app(line + 11)) status("studio-unavailable", NULL);
+        return;
+    }
+    if (!strcmp(line, "pair-begin")) {
+        begin_pairing();
+        return;
+    }
+    if (!strcmp(line, "pair-online")) {
+        begin_online_pairing();
+        return;
+    }
+    if (!strcmp(line, "pair-cancel")) {
+        end_pairing();
+        status("pair-cancelled", NULL);
+        return;
+    }
+#endif
+    if (strcmp(line, "info") == 0) {
+        info();
+    } else if (strcmp(line, "ping") == 0) {
+        status("pong", NULL);
+    } else if (strcmp(line, "list") == 0) {
+#if CONFIG_MAGEAI_DISPLAY_BOARD
+        navigate(NULL);
+#else
+        request("list", NULL);
+#endif
+    } else if (strcmp(line, "refresh") == 0) {
+#if CONFIG_MAGEAI_DISPLAY_BOARD
+        receipt_checks = 0;
+        request(showing_history ? "history" : "list", NULL);
+#else
+        request("history", NULL);
+#endif
+    } else if (strncmp(line, "open ", 5) == 0) {
+#if CONFIG_MAGEAI_DISPLAY_BOARD
+        if (session_id_valid(line + 5)) navigate(line + 5);
+        else status("invalid-session", NULL);
+#else
+        if (waiting_for) {
+            status("busy", NULL);
+        } else if (session_id_valid(line + 5)) {
+            if (session[0] && strcmp(session, line + 5) != 0) {
+                memset(draft, 0, sizeof(draft));
+            }
+            strcpy(session, line + 5);
+            request("history", NULL);
+        } else {
+            status("invalid-session", NULL);
+        }
+#endif
+    } else if (strcmp(line, "history") == 0) {
+        request("history", NULL);
+#if CONFIG_MAGEAI_DISPLAY_BOARD
+    } else if (strncmp(line, "choice ", 7) == 0 && strlen(line) < CHOICE_COMMAND_CAPACITY &&
+               strlen(line + 7) >= 26) {
+        if (!board_wifi_configured()) {
+            status("wifi-unavailable", "选择功能需要连接 Wi-Fi");
+        } else if (waiting_for && waiting_wifi_poll) {
+            if (!deferred_wifi_choice[0] && !deferred_wifi_command && !capture_active &&
+                !studio_transcript_pending) {
+                strcpy(deferred_wifi_choice, line);
+                status("choice-pending", NULL);
+            }
+        } else {
+            request("choice", line + 7);
+        }
+#endif
+    } else if (strncmp(line, "draft ", 6) == 0) {
+        if (waiting_for) {
+            status("busy", NULL);
+        } else if (!session[0]) {
+            status("select-session", NULL);
+        } else if (!line[6] || strlen(line + 6) >= sizeof(draft)) {
+            status("invalid-draft", NULL);
+        } else {
+            strcpy(draft, line + 6);
+            status("draft-ready", draft);
+        }
+    } else if (strcmp(line, "confirm") == 0) {
+#if CONFIG_MAGEAI_DISPLAY_BOARD
+        if (!showing_history) {
+            status("select-session", NULL);
+            return;
+        }
+        if (draft[0] && waiting_for && waiting_wifi_poll) {
+            if (!deferred_wifi_command && !capture_active && !studio_transcript_pending) {
+                deferred_wifi_command = "confirm";
+                status("send-pending", NULL);
+            }
+            return;
+        }
+#endif
+        if (!draft[0]) {
+            status("no-draft", NULL);
+        } else if (request("send", draft)) {
+#if CONFIG_MAGEAI_DISPLAY_BOARD
+            if (waiting_wifi) {
+                return;
+            }
+#endif
+            memset(draft, 0, sizeof(draft));
+#if CONFIG_MAGEAI_DISPLAY_BOARD
+            board_screen_status("submitted", NULL);
+#endif
+        }
+#if CONFIG_MAGEAI_DISPLAY_BOARD
+#if CONFIG_MAGEAI_OTA_UPDATES
+    } else if (!strcmp(line, "ota-check") || !strcmp(line, "ota-install")) {
+        if (capture_active || studio_transcript_pending || board_wifi_setup_active() ||
+            (waiting_for && waiting_mutation)) {
+            status("busy", NULL);
+        } else {
+            mageai_ota_request(!strcmp(line, "ota-install"));
+        }
+#endif
+    } else if (!strcmp(line, "wifi-device-scan")) {
+        if (waiting_for && waiting_wifi_poll && !capture_active && !studio_transcript_pending) {
+            if (!deferred_wifi_command && !deferred_wifi_choice[0]) {
+                deferred_wifi_command = "wifi-device-scan";
+                return;
+            }
+            status("wifi-device-scan-failed", NULL);
+        } else if (waiting_for || capture_active || pairing_active() || studio_transcript_pending) {
+            status("wifi-device-scan-failed", NULL);
+        } else {
+            const esp_err_t err = board_wifi_device_scan();
+            if (board_wifi_setup_active()) {
+                last_wifi_online = false;
+                board_screen_wifi_network(NULL);
+                status("wifi-device-scanning", NULL);
+            }
+            if (err != ESP_OK) status("wifi-device-scan-failed", NULL);
+        }
+    } else if (!strcmp(line, "wifi-device-submit")) {
+        char ssid[33];
+        char password[64];
+        if (board_screen_wifi_credentials(ssid, password)) {
+            const esp_err_t err = board_wifi_device_connect(ssid, password);
+            memset(password, 0, sizeof(password));
+            status(err == ESP_OK ? "wifi-device-connecting" : "wifi-device-failed",
+                err == ESP_OK ? NULL : "连接失败，请检查密码");
+        }
+    } else if (!strcmp(line, "wifi-device-cancel")) {
+        if (deferred_wifi_command && !strcmp(deferred_wifi_command, "wifi-device-scan")) deferred_wifi_command = NULL;
+        board_wifi_setup_stop();
+        status("wifi-device-closed", NULL);
+    } else if (strcmp(line, "wifi-setup") == 0) {
+        if (waiting_for && waiting_wifi_poll && !capture_active && !studio_transcript_pending) {
+            if (!deferred_wifi_command && !deferred_wifi_choice[0]) {
+                deferred_wifi_command = "wifi-setup";
+                status("wifi-setup-pending", NULL);
+            }
+        } else if (waiting_for || capture_active || studio_transcript_pending) {
+            status("busy", "Finish the current operation first");
+        } else if (board_wifi_setup_active()) {
+            esp_err_t err = board_wifi_setup_stop();
+            status("wifi-setup-closed", err == ESP_OK ? "Wi-Fi setup closed" : esp_err_to_name(err));
+        } else {
+            wifi_setup_info_t setup;
+            esp_err_t err = board_wifi_setup_start(&setup);
+            if (err == ESP_OK) {
+                // The temporary AP password is visible only on the device.
+                last_wifi_online = false;
+                board_screen_wifi_network(NULL);
+                board_screen_wifi_setup(setup.ssid, setup.password);
+            } else {
+                status("wifi-error", esp_err_to_name(err));
+            }
+        }
+    } else if (strcmp(line, "relay-clear") == 0) {
+        if (waiting_for || capture_active) {
+            status("busy", NULL);
+            return;
+        }
+        esp_err_t err = board_relay_clear();
+        status(err == ESP_OK ? "relay-cleared" : "relay-config-error", esp_err_to_name(err));
+        if (err == ESP_OK) {
+            vTaskDelay(pdMS_TO_TICKS(150));
+            esp_restart();
+        }
+    } else if (strcmp(line, "wifi-reset") == 0) {
+        if (waiting_for || capture_active) {
+            status("busy", NULL);
+            return;
+        }
+        esp_err_t err = board_wifi_clear();
+        status(err == ESP_OK ? "wifi-cleared" : "wifi-error", esp_err_to_name(err));
+        if (err == ESP_OK) {
+            vTaskDelay(pdMS_TO_TICKS(150));
+            esp_restart();
+        }
+    } else if (strcmp(line, "screen-settings") == 0) {
+        board_screen_settings(true);
+    } else if (strcmp(line, "screen-settings-back") == 0) {
+        board_screen_settings(false);
+    } else if (strncmp(line, "screen-press ", 13) == 0) {
+        int x, y;
+        if (sscanf(line + 13, "%d %d", &x, &y) == 2) board_screen_touch(x, y, true);
+    } else if (strcmp(line, "screen-unpress") == 0) {
+        board_screen_touch(0, 0, false);
+    } else if (strcmp(line, "studio-clock") == 0) {
+        if (!board_studio_clock()) status("studio-clock-unavailable", NULL);
+    } else if (strncmp(line, "screen-snapshot ", 16) == 0) {
+        unsigned id;
+        if (sscanf(line + 16, "%u", &id) == 1 && id) prepare_screen_snapshot(id);
+    } else if (strncmp(line, "screen-pixels ", 14) == 0) {
+        unsigned id, start;
+        if (sscanf(line + 14, "%u %u", &id, &start) == 2) send_screen_chunks(id, start);
+    } else if (strncmp(line, "screen-release ", 15) == 0) {
+        unsigned id;
+        if (sscanf(line + 15, "%u", &id) == 1 && id == screen_id) release_screen_snapshot();
+    } else if (strncmp(line, "screen-test ", 12) == 0) {
+        const char *mode = line + 12;
+        const esp_err_t err = board_screen_test(mode);
+        status(err == ESP_OK ? "screen-test-ready" : "screen-test-error", err == ESP_OK ? mode : esp_err_to_name(err));
+    } else if (strcmp(line, "screen-bench") == 0) {
+        if (waiting_for || capture_active) {
+            status("busy", NULL);
+            return;
+        }
+        const unsigned frames = 8;
+        int64_t elapsed = board_screen_benchmark(frames);
+        cJSON *frame = cJSON_CreateObject();
+        cJSON_AddStringToObject(frame, "type", "screen-bench");
+        cJSON_AddNumberToObject(frame, "frames", frames);
+        cJSON_AddNumberToObject(frame, "elapsedUs", (double)elapsed);
+        write_frame(frame);
+    } else if (!strcmp(line, "note-start")) {
+        if (capture_active || studio_transcript_pending || note_active || board_wifi_setup_active()) {
+            status("busy", NULL);
+        } else if (!board_studio_voice_configured() || !board_wifi_online()) {
+            status("studio-voice-unavailable", NULL);
+        } else if (board_screen_note_can_start()) {
+            board_voice_stream_t *stream = board_voice_stream_create();
+            const esp_err_t err = stream ? board_mic_begin_note(stream, submit_note_segment, post_recording) : ESP_ERR_NO_MEM;
+            board_voice_stream_release(stream);
+            if (err == ESP_OK) {
+                capture_active = note_active = true;
+                note_interrupted = false;
+                status("note-recording", NULL);
+            } else {
+                status("recording-unavailable", esp_err_to_name(err));
+            }
+        }
+    } else if (!strcmp(line, "note-stop")) {
+        if (note_active && capture_active) {
+            board_mic_end();
+            status("note-finalizing", NULL);
+        }
+    } else if (!strcmp(line, "mic-test") || !strcmp(line, "record-start") ||
+               !strcmp(line, "record-start-studio") || !strcmp(line, "record-start-answer")) {
+        bool diagnostic = strcmp(line, "mic-test") == 0;
+        bool standalone = !strcmp(line, "record-start-studio");
+        bool answering = !strcmp(line, "record-start-answer");
+        if (!diagnostic && (!board_studio_voice_configured() || !board_wifi_online())) {
+            status("studio-voice-unavailable", NULL);
+            return;
+        }
+        if (capture_active || note_active || (!diagnostic && (studio_transcript_pending ||
+            (waiting_for && !waiting_wifi_poll && !standalone) ||
+            deferred_wifi_command || deferred_wifi_choice[0] ||
+            board_wifi_setup_active()))) {
+            status("busy", NULL);
+        } else {
+            board_voice_stream_t *stream = diagnostic ? NULL : board_voice_stream_create();
+            esp_err_t err = !diagnostic && !stream ? ESP_ERR_NO_MEM :
+                board_mic_begin(diagnostic, stream, post_recording);
+            bool started = err == ESP_OK;
+            if (started && !diagnostic && !showing_history && !standalone) session[0] = '\0';
+            if (started && stream) {
+                started = board_studio_transcribe(stream);
+                if (started) {
+                    studio_transcript_pending = true;
+                    studio_voice_only = standalone;
+                    studio_record_released = 0;
+                } else {
+                    atomic_store(&stream->cancelled, true);
+                    board_mic_end();
+                    status("studio-voice-unavailable", NULL);
+                }
+            }
+            board_voice_stream_release(stream);
+            if (err == ESP_OK) {
+                capture_active = true;
+                if (!diagnostic) answer_recording = answering;
+                if (!diagnostic && started && !standalone && !answering) {
+                    memset(draft, 0, sizeof(draft));
+                    board_screen_status("discarded", NULL);
+                }
+            }
+            if (started) status("recording", NULL);
+            else if (err != ESP_OK) status("recording-unavailable", esp_err_to_name(err));
+        }
+    } else if (strcmp(line, "record-stop") == 0) {
+        if (studio_transcript_pending && !studio_record_released) studio_record_released = esp_timer_get_time();
+        board_mic_end();
+#endif
+    } else if (strcmp(line, "discard") == 0 || strcmp(line, "redo") == 0) {
+#if CONFIG_MAGEAI_DISPLAY_BOARD
+        if ((waiting_for && waiting_wifi_send) ||
+            (deferred_wifi_command && !strcmp(deferred_wifi_command, "confirm"))) {
+            return;
+        }
+#endif
+        memset(draft, 0, sizeof(draft));
+        status("discarded", NULL);
+    } else if (strcmp(line, "cancel") == 0) {
+#if CONFIG_MAGEAI_DISPLAY_BOARD
+        if (waiting_for && waiting_wifi && (waiting_wifi_poll || waiting_wifi_send)) {
+            if (!deferred_wifi_command && !capture_active && !studio_transcript_pending) {
+                deferred_wifi_command = "cancel";
+                status("stop-pending", NULL);
+            }
+            return;
+        }
+#endif
+        request("cancel", NULL);
+    } else if (strcmp(line, "receipt") == 0) {
+        request("receipt", NULL);
+    } else if (strncmp(line, "receipt ", 8) == 0) {
+        request("receipt", line + 8);
+    } else if (strcmp(line, "link-reset") == 0) {
+#if CONFIG_MAGEAI_DISPLAY_BOARD
+        if (waiting_for && waiting_wifi) {
+            status("busy", "Wi-Fi request still running");
+            return;
+        }
+        if (capture_active) {
+            status("busy", "Release the recording button first.");
+            return;
+        }
+        release_audio();
+        waiting_transcript = false;
+#endif
+        waiting_for = 0;
+        memset(draft, 0, sizeof(draft));
+        status("link-reset", "Use receipt or history to check any unconfirmed send.");
+    } else {
+        status("unknown-command", NULL);
+    }
+}
+
+#if CONFIG_MAGEAI_DISPLAY_BOARD
+static void send_audio_chunk(const cJSON *offset)
+{
+    if (!audio_pcm || !cJSON_IsNumber(offset) || offset->valuedouble != audio_offset) {
+        return;
+    }
+    cJSON *frame = cJSON_CreateObject();
+    cJSON_AddNumberToObject(frame, "seq", waiting_for);
+    cJSON_AddNumberToObject(frame, "offset", audio_offset);
+    if (audio_offset == audio_size) {
+        cJSON_AddStringToObject(frame, "type", "audio-end");
+        release_audio();
+    } else {
+        const size_t size = audio_size - audio_offset < 768 ? audio_size - audio_offset : 768;
+        size_t written = 0;
+        if (mbedtls_base64_encode(audio_base64, sizeof(audio_base64), &written, audio_pcm + audio_offset, size) != 0) {
+            cJSON_Delete(frame);
+            release_audio();
+            waiting_for = 0;
+            waiting_transcript = false;
+            status("audio-encoding-error", NULL);
+            return;
+        }
+        cJSON_AddStringToObject(frame, "type", "audio");
+        cJSON_AddStringToObject(frame, "base64", (const char *)audio_base64);
+        audio_offset += size;
+    }
+    write_frame(frame);
+}
+#endif
+
+static void process_line(const char *line)
+{
+    if (strncmp(line, FRAME_PREFIX, sizeof(FRAME_PREFIX) - 1) != 0) {
+        command(line);
+        return;
+    }
+    cJSON *frame = cJSON_Parse(line + sizeof(FRAME_PREFIX) - 1);
+    const cJSON *type = cJSON_GetObjectItemCaseSensitive(frame, "type");
+    const cJSON *id = cJSON_GetObjectItemCaseSensitive(frame, "seq");
+    const cJSON *detail = cJSON_GetObjectItemCaseSensitive(frame, "detail");
+#if CONFIG_MAGEAI_DISPLAY_BOARD
+    if (cJSON_IsString(type) && !strcmp(type->valuestring, "studio-config")) {
+        esp_err_t err = capture_active || studio_transcript_pending ? ESP_ERR_INVALID_STATE : board_studio_configure(frame);
+        cJSON_Delete(frame);
+        status(err == ESP_OK ? "studio-configured" : "studio-config-error", esp_err_to_name(err));
+        if (err == ESP_OK) {
+            vTaskDelay(pdMS_TO_TICKS(150));
+            esp_restart();
+        }
+        return;
+    }
+    if (cJSON_IsString(type) && !strcmp(type->valuestring, "relay-config")) {
+        esp_err_t err = waiting_for || capture_active ? ESP_ERR_INVALID_STATE : board_relay_store(frame);
+        cJSON_Delete(frame);
+        status(err == ESP_OK ? "relay-configured" : "relay-config-error", esp_err_to_name(err));
+        if (err == ESP_OK) {
+            vTaskDelay(pdMS_TO_TICKS(150));
+            esp_restart();
+        }
+        return;
+    }
+    if (cJSON_IsString(type) && !strcmp(type->valuestring, "relay-clock")) {
+        const cJSON *time = cJSON_GetObjectItemCaseSensitive(frame, "unix");
+        if (cJSON_IsNumber(time) && time->valuedouble >= 1735689600 && time->valuedouble <= 4102444800) {
+            struct timeval now = {.tv_sec = (time_t)time->valuedouble};
+            settimeofday(&now, NULL);
+        }
+        cJSON_Delete(frame);
+        return;
+    }
+    if (cJSON_IsString(type) && !strcmp(type->valuestring, "pair-commit")) {
+        commit_pairing(frame);
+        cJSON_Delete(frame);
+        return;
+    }
+    if (cJSON_IsString(type) && strcmp(type->valuestring, "wifi-config") == 0) {
+        esp_err_t err = waiting_for || capture_active ? ESP_ERR_INVALID_STATE : board_wifi_store(frame);
+        cJSON_Delete(frame);
+        status(err == ESP_OK ? "wifi-configured" : "wifi-error", esp_err_to_name(err));
+        if (err == ESP_OK) {
+            vTaskDelay(pdMS_TO_TICKS(150));
+            esp_restart();
+        }
+        return;
+    }
+    if (waiting_wifi) {
+        cJSON_Delete(frame);
+        return;
+    }
+#endif
+    if (!waiting_for || !cJSON_IsString(type) || !cJSON_IsNumber(id) ||
+        id->valuedouble != waiting_for) {
+        cJSON_Delete(frame);
+        return;
+    }
+#if CONFIG_MAGEAI_DISPLAY_BOARD
+    waiting_since = xTaskGetTickCount();
+#endif
+    if (strcmp(type->valuestring, "reply") == 0) {
+#if CONFIG_MAGEAI_DISPLAY_BOARD
+        release_audio();
+        waiting_transcript = false;
+#endif
+        waiting_for = 0;
+        status("workstation-reply", cJSON_IsString(detail) ? detail->valuestring : NULL);
+    } else if (strcmp(type->valuestring, "data") == 0) {
+#if CONFIG_MAGEAI_DISPLAY_BOARD
+        const cJSON *data = cJSON_GetObjectItemCaseSensitive(frame, "data");
+        const cJSON *kind = cJSON_GetObjectItemCaseSensitive(data, "kind");
+        if (waiting_transcript && cJSON_IsString(kind) && !strcmp(kind->valuestring, "transcript")) {
+            const cJSON *text = cJSON_GetObjectItemCaseSensitive(data, "text");
+            if (cJSON_IsString(text) && text->valuestring[0] && strlen(text->valuestring) < sizeof(draft)) {
+                if (answer_recording) status("answer-draft-ready", text->valuestring);
+                else {
+                    strcpy(draft, text->valuestring);
+                    status("draft-ready", draft);
+                }
+            } else {
+                status("no-transcript", "No speech recognized");
+            }
+        } else {
+            board_screen_record(data);
+        }
+#endif
+        cJSON_ReplaceItemInObjectCaseSensitive(frame, "type", cJSON_CreateString("device-data"));
+        write_frame(frame);
+        return;
+#if CONFIG_MAGEAI_DISPLAY_BOARD
+    } else if (waiting_transcript && strcmp(type->valuestring, "audio-ack") == 0) {
+        send_audio_chunk(cJSON_GetObjectItemCaseSensitive(frame, "offset"));
+#endif
+    }
+    cJSON_Delete(frame);
+}
+
+static void setup_console(void)
+{
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+    usb_serial_jtag_driver_config_t config = { .tx_buffer_size = INPUT_CAPACITY, .rx_buffer_size = INPUT_CAPACITY };
+    ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&config));
+    usb_serial_jtag_vfs_use_driver();
+#else
+    const uart_config_t config = {
+        .baud_rate = CONFIG_ESP_CONSOLE_UART_BAUDRATE,
+        .data_bits = UART_DATA_8_BITS,
+        .parity = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+    ESP_ERROR_CHECK(uart_driver_install(CONFIG_ESP_CONSOLE_UART_NUM, INPUT_CAPACITY, 0, 0, NULL, 0));
+    ESP_ERROR_CHECK(uart_param_config(CONFIG_ESP_CONSOLE_UART_NUM, &config));
+    uart_vfs_dev_use_driver(CONFIG_ESP_CONSOLE_UART_NUM);
+#endif
+    fcntl(fileno(stdout), F_SETFL, 0);
+#if CONFIG_MAGEAI_DISPLAY_BOARD
+    fcntl(fileno(stdin), F_SETFL, O_NONBLOCK);
+#else
+    fcntl(fileno(stdin), F_SETFL, 0);
+#endif
+    setvbuf(stdin, NULL, _IONBF, 0);
+    setvbuf(stdout, NULL, _IONBF, 0);
+}
+
+#if CONFIG_MAGEAI_DISPLAY_BOARD
+static void setup_board(void)
+{
+    screen_commands = xQueueCreate(8, sizeof(screen_command_t));
+    recording_results = xQueueCreate(1, sizeof(recording_result_t));
+    if (!screen_commands || !recording_results) {
+        status("board-init-error", "command queues");
+        return;
+    }
+    i2c_master_bus_handle_t i2c;
+    const i2c_master_bus_config_t config = {
+#if CONFIG_MAGEAI_YIXING_Y2
+        .i2c_port = I2C_NUM_0, .sda_io_num = GPIO_NUM_1, .scl_io_num = GPIO_NUM_2,
+        .flags.enable_internal_pullup = 1,
+#else
+        .i2c_port = I2C_NUM_0, .sda_io_num = 16, .scl_io_num = 15,
+#endif
+        .clk_source = I2C_CLK_SRC_DEFAULT, .glitch_ignore_cnt = 7,
+    };
+    esp_err_t err = i2c_new_master_bus(&config, &i2c);
+    if (err != ESP_OK) {
+        status("board-init-error", esp_err_to_name(err));
+        return;
+    }
+#if CONFIG_MAGEAI_YIXING_Y2
+    board_y2_charging_init(i2c);
+#endif
+    err = board_screen_start(i2c, post_screen_command);
+    screen_ready = err == ESP_OK;
+    status(err == ESP_OK ? "display-touch-ready" : "display-touch-error", esp_err_to_name(err));
+    err = board_mic_init(i2c);
+    microphone_ready = err == ESP_OK;
+    status(err == ESP_OK ? "mic-ready" : "mic-error",
+        err == ESP_OK ? "USB link | Tap Sessions" : esp_err_to_name(err));
+    err = board_wifi_init();
+    wifi_initialized = err == ESP_OK;
+    if (err != ESP_OK) {
+        status("wifi-error", esp_err_to_name(err));
+    } else {
+        if (board_studio_init() != ESP_OK) status("studio-unavailable", NULL);
+        board_screen_load_preferences();
+        if (board_wifi_has_network()) status("wifi-connecting", "Connecting to Wi-Fi...");
+    }
+}
+
+static void wifi_record(cJSON *item, const char *kind)
+{
+    if (!cJSON_IsObject(item)) {
+        return;
+    }
+    cJSON_AddStringToObject(item, "kind", kind);
+    board_screen_record(item);
+    cJSON *frame = cJSON_CreateObject();
+    cJSON_AddStringToObject(frame, "type", "device-data");
+    cJSON_AddNumberToObject(frame, "seq", waiting_for);
+    cJSON_AddItemReferenceToObject(frame, "data", item);
+    write_frame(frame);
+}
+
+static void wifi_array(cJSON *items, const char *kind)
+{
+    cJSON *item;
+    cJSON_ArrayForEach(item, items) {
+        wifi_record(item, kind);
+    }
+}
+
+static void send_unconfirmed(const char *request_id)
+{
+    memset(draft, 0, sizeof(draft));
+    strlcpy(receipt_session, waiting_session, sizeof(receipt_session));
+    strlcpy(receipt_request, request_id, sizeof(receipt_request));
+    receipt_checks = 0;
+    last_receipt_check = xTaskGetTickCount();
+    status("send-unconfirmed", receipt_session);
+}
+
+static void monitor_current_session(void)
+{
+    if (showing_history && !strcmp(waiting_session, session)) {
+        monitor_history = true;
+        monitor_started = xTaskGetTickCount();
+        last_poll = monitor_started - pdMS_TO_TICKS(1500);
+    }
+}
+
+static void handle_wifi_result(wifi_result_t result)
+{
+    if (!waiting_wifi || result.seq != waiting_for) {
+        cJSON_Delete(result.data);
+        return;
+    }
+    if (!strcmp(result.action, "ping")) {
+        waiting_for = 0;
+        waiting_wifi = false;
+        waiting_wifi_poll = false;
+        if (!strcmp(result.error, WIFI_WORKSTATION_UNPAIRED)) {
+            status("workstation-reply", result.error);
+        }
+        cJSON_Delete(result.data);
+        return;
+    }
+    const bool sent = !strcmp(result.action, "send");
+    const bool checking = !strcmp(result.action, "receipt");
+    const cJSON *delivery = cJSON_GetObjectItemCaseSensitive(result.data, "state");
+    const char *delivery_state = cJSON_IsString(delivery) ? delivery->valuestring : "";
+    if (sent) {
+        if (result.delivery_unknown || !strcmp(delivery_state, "unknown")) {
+            send_unconfirmed(result.request_id);
+        } else if (result.data && strcmp(delivery_state, "failed")) {
+            memset(draft, 0, sizeof(draft));
+            receipt_session[0] = receipt_request[0] = '\0';
+            board_screen_status("submitted", NULL);
+        } else {
+            status("send-rejected", NULL);
+        }
+        if (result.data || result.delivery_unknown || !strcmp(result.error, "stale-workstation")) {
+            monitor_current_session();
+        }
+    } else if (checking && !strcmp(waiting_session, receipt_session)) {
+        const cJSON *request_id = cJSON_GetObjectItemCaseSensitive(result.data, "requestId");
+        const cJSON *recorded = cJSON_GetObjectItemCaseSensitive(result.data, "recorded");
+        if (cJSON_IsString(request_id) && !strcmp(request_id->valuestring, receipt_request) &&
+            cJSON_IsTrue(recorded) && (!strcmp(delivery_state, "accepted") ||
+            !strcmp(delivery_state, "failed") || !delivery_state[0])) {
+            receipt_session[0] = receipt_request[0] = '\0';
+            status(!strcmp(delivery_state, "failed") ? "receipt-rejected" : "receipt-accepted",
+                waiting_session);
+            monitor_current_session();
+        }
+    }
+    if (!strcmp(result.action, "cancel")) {
+        if (result.data && !strcmp(delivery_state, "cancelled")) {
+            status("stopped", NULL);
+        } else if (!result.data || strcmp(delivery_state, "cancelling")) {
+            status("stop-rejected", result.delivery_unknown ? "停止回执待核对。" :
+                "正在核对任务是否已结束。");
+        }
+        monitor_current_session();
+    } else if (!strcmp(result.action, "choice")) {
+        status(result.data ? "choice-submitted" : "choice-rejected", NULL);
+        monitor_current_session();
+    }
+    if (result.data) {
+        if (!strcmp(result.action, "list")) {
+            wifi_array(cJSON_GetObjectItemCaseSensitive(result.data, "agents"), "agent");
+            wifi_array(cJSON_GetObjectItemCaseSensitive(result.data, "sessions"), "session");
+        } else if (!strcmp(result.action, "history")) {
+            cJSON *turn = cJSON_GetObjectItemCaseSensitive(result.data, "turn");
+            const cJSON *state = cJSON_GetObjectItemCaseSensitive(turn, "state");
+            if (cJSON_IsString(state) && showing_history && !strcmp(waiting_session, session)) {
+                const char *name = state->valuestring;
+                if (!strcmp(name, "running") || !strcmp(name, "waiting-on-workstation") ||
+                    !strcmp(name, "waiting-for-input") || !strcmp(name, "cancelling")) {
+                    monitor_history = true;
+                    monitor_started = xTaskGetTickCount();
+                } else if (strcmp(name, "unknown")) {
+                    monitor_history = false;
+                }
+            }
+            wifi_record(turn, "turn");
+            wifi_record(cJSON_GetObjectItemCaseSensitive(result.data, "session"), "session-meta");
+            wifi_record(cJSON_GetObjectItemCaseSensitive(result.data, "choice"), "choice");
+            wifi_array(cJSON_GetObjectItemCaseSensitive(result.data, "messages"), "message");
+        } else if (!strcmp(result.action, "transcribe")) {
+            const cJSON *text = cJSON_GetObjectItemCaseSensitive(result.data, "transcript");
+            if (cJSON_IsString(text) && text->valuestring[0] && strlen(text->valuestring) < sizeof(draft)) {
+                if (answer_recording) status("answer-draft-ready", text->valuestring);
+                else {
+                    strcpy(draft, text->valuestring);
+                    status("draft-ready", draft);
+                }
+            } else {
+                status("no-transcript", "No speech recognized");
+            }
+            cJSON *record = cJSON_CreateObject();
+            if (cJSON_IsString(text)) {
+                cJSON_AddStringToObject(record, "text", text->valuestring);
+            }
+            wifi_record(record, "transcript");
+            cJSON_Delete(record);
+        } else {
+            wifi_record(result.data, "receipt");
+        }
+    }
+    if (!result.data && !strcmp(result.action, "transcribe")) {
+        if (!strcmp(result.error, "recording-too-short")) {
+            status("recording-too-short", "请按住按钮多说一会。");
+        } else {
+            status("transcription-error", !strncmp(result.error, "Relay audio", 11) ?
+                "录音上传中断，请重新录音。" : "未收到转写结果，请重试。");
+        }
+    }
+    waiting_for = 0;
+    waiting_wifi = false;
+    waiting_wifi_poll = false;
+    waiting_transcript = false;
+    waiting_stop = false;
+    waiting_choice = false;
+    status("workstation-reply", result.data ? "ok" : result.error);
+    cJSON_Delete(result.data);
+}
+
+static void poll_wifi(void)
+{
+    poll_online_pairing();
+#if CONFIG_MAGEAI_OTA_UPDATES
+    const mageai_ota_state_t ota_state = mageai_ota_status().state;
+    if (ota_state == OTA_DOWNLOADING || ota_state == OTA_REBOOTING) return;
+#endif
+    if (pairing_id[0] && xTaskGetTickCount() - pairing_started >= pdMS_TO_TICKS(120000)) {
+        end_pairing();
+    }
+    if (board_wifi_setup_active()) {
+        board_wifi_network_t networks[BOARD_WIFI_SCAN_MAX];
+        size_t count;
+        if (board_wifi_device_scan_result(networks, &count)) board_screen_wifi_scan_result(networks, count);
+        char message[96];
+        const char *event = board_wifi_setup_poll(message, sizeof(message));
+        if (event) status(event, message);
+        return;
+    }
+    if (!board_wifi_has_network()) return;
+    bool online = board_wifi_online();
+    if (online != last_wifi_online) {
+        last_wifi_online = online;
+        if (online) receipt_checks = 0;
+        if (online) {
+            board_clock_start();
+            board_wifi_remember_connected();
+        }
+        char ssid[33];
+        board_screen_wifi_network(online && board_wifi_ssid(ssid, sizeof(ssid)) ? ssid : NULL);
+        status(online ? "wifi-online" : "wifi-offline",
+            online ? (board_wifi_configured() ? "Wi-Fi 已连接" : "Wi-Fi 已连接 · 等待绑定") : "Wi-Fi 断开 · 正在重连");
+#if CONFIG_MAGEAI_YIXING_Y2
+        if (online && board_screen_is_awake()) board_screen_schedule_page_sync();
+#else
+        if (online && board_wifi_configured() && !waiting_for && !capture_active && !pairing_active()) {
+            last_poll = xTaskGetTickCount();
+            request_audio(showing_history ? "history" : "list", NULL, NULL, 0, true, NULL);
+        }
+#endif
+    }
+    wifi_result_t result;
+    if (board_wifi_take_result(&result)) {
+        handle_wifi_result(result);
+    }
+    if (!waiting_for && deferred_wifi_command) {
+        const char *next = deferred_wifi_command;
+        deferred_wifi_command = NULL;
+        command(next);
+        if (!waiting_for) {
+            if (!strcmp(next, "confirm") && draft[0]) status("send-rejected", NULL);
+            if (!strcmp(next, "cancel")) status("stop-rejected", "未能发送停止请求。");
+        }
+    }
+    if (!waiting_for && !capture_active && deferred_wifi_session[0]) {
+        char next[sizeof(deferred_wifi_session)];
+        strcpy(next, deferred_wifi_session);
+        deferred_wifi_session[0] = '\0';
+        last_poll = xTaskGetTickCount();
+        request_audio(next, NULL, NULL, 0, true, NULL);
+    }
+    if (!waiting_for && deferred_wifi_choice[0]) {
+        char next[sizeof(deferred_wifi_choice)];
+        strcpy(next, deferred_wifi_choice);
+        deferred_wifi_choice[0] = '\0';
+        command(next);
+        if (!waiting_for) status("choice-rejected", NULL);
+    }
+    TickType_t now = xTaskGetTickCount();
+#if CONFIG_MAGEAI_YIXING_Y2
+    if (!board_screen_is_awake()) return;
+    if (online && !waiting_for && !capture_active && !pairing_active()) {
+        const char *action = board_screen_take_page_sync();
+        if (action && board_wifi_configured() && request_audio(action, NULL, NULL, 0, true, NULL)) {
+            last_poll = now;
+            return;
+        }
+    }
+    if (!board_screen_agent_visible()) return;
+#endif
+    if (online && showing_history && receipt_request[0] && !strcmp(session, receipt_session) &&
+        !waiting_for && !capture_active && !pairing_active() && receipt_checks < 4 &&
+        now - last_receipt_check >= pdMS_TO_TICKS(5000)) {
+        last_receipt_check = now;
+        if (request_audio("receipt", receipt_request, NULL, 0, true, NULL)) ++receipt_checks;
+    }
+    if (monitor_history && now - monitor_started >= pdMS_TO_TICKS(90000)) {
+        monitor_history = false;
+    }
+    if (online && showing_history && monitor_history && !waiting_for && !capture_active && !pairing_active() &&
+        now - last_poll >= pdMS_TO_TICKS(1500)) {
+        last_poll = now;
+        request_audio("history", NULL, NULL, 0, true, NULL);
+    }
+#if !CONFIG_MAGEAI_YIXING_Y2
+    if (online && board_wifi_configured() && !showing_history && !waiting_for && !capture_active && !pairing_active() &&
+        now - last_poll >= pdMS_TO_TICKS(5000)) {
+        last_poll = now;
+        request_audio("list", NULL, NULL, 0, true, NULL);
+    }
+    if (online && board_wifi_configured() && showing_history && !monitor_history &&
+        !waiting_for && !capture_active && !pairing_active() && now - last_poll >= pdMS_TO_TICKS(15000)) {
+        last_poll = now;
+        request_audio("ping", NULL, NULL, 0, true, NULL);
+    }
+#endif
+}
+
+static void finish_note_if_ready(void)
+{
+    if (!note_active || capture_active || atomic_load(&note_segments)) return;
+    note_active = false;
+    status(note_interrupted ? "note-interrupted" : "note-complete", NULL);
+}
+
+static void handle_recording(recording_result_t result)
+{
+    capture_active = false;
+    if (note_active) {
+        note_interrupted |= result.error != ESP_OK;
+        if (atomic_load(&note_segments)) status("note-finalizing", NULL);
+        finish_note_if_ready();
+        return;
+    }
+    if (result.streamed) {
+        if (result.error == ESP_OK && studio_transcript_pending) {
+            status("transcribe-pending", NULL);
+        }
+        return;
+    }
+    if (result.error != ESP_OK) {
+        status("recording-error", esp_err_to_name(result.error));
+    } else {
+        uint32_t total = 0;
+        uint32_t peak = 0;
+        size_t count = result.bytes / sizeof(int16_t);
+        for (size_t i = 0; i < count; ++i) {
+            uint32_t amplitude = abs(result.pcm[i]);
+            total += amplitude;
+            if (amplitude > peak) {
+                peak = amplitude;
+            }
+        }
+        cJSON *frame = cJSON_CreateObject();
+        cJSON_AddStringToObject(frame, "type", "microphone");
+        cJSON_AddNumberToObject(frame, "samples", count);
+        cJSON_AddNumberToObject(frame, "sampleRate", BOARD_AUDIO_RATE);
+        cJSON_AddNumberToObject(frame, "peak", peak);
+        cJSON_AddNumberToObject(frame, "meanAbsolute", count ? total / count : 0);
+        write_frame(frame);
+        status("recording-done", "Microphone capture complete");
+    }
+    free(result.pcm);
+}
+
+static void poll_studio(void)
+{
+    if (studio_metrics) {
+        const int64_t presented = board_screen_voice_presented();
+        if (presented >= studio_metrics_received || esp_timer_get_time() - studio_metrics_received > 500000) {
+            if (presented >= studio_metrics_received) {
+                cJSON_AddNumberToObject(studio_metrics, "screenMs", (presented - studio_metrics_received) / 1000.0);
+                if (studio_metrics_release) {
+                    cJSON_AddNumberToObject(studio_metrics, "releaseToDraftMs", (presented - studio_metrics_release) / 1000.0);
+                }
+            }
+            write_frame(studio_metrics);
+            studio_metrics = NULL;
+        }
+    }
+    studio_result_t result;
+    if (!board_studio_take_result(&result)) return;
+    if (result.kind == STUDIO_CLOCK) {
+        if (result.data) {
+            cJSON_AddStringToObject(result.data, "type", "studio-clock");
+            write_frame(result.data);
+            result.data = NULL;
+        } else status("studio-clock-unavailable", NULL);
+    } else if (result.kind == STUDIO_NOTE) {
+        atomic_fetch_sub(&note_segments, 1);
+        const cJSON *text = cJSON_GetObjectItemCaseSensitive(result.data, "transcript");
+        if ((cJSON_IsString(text) && !board_screen_note_append(text->valuestring)) ||
+            (!result.data && strcmp(result.error, "recording-too-short"))) {
+            note_interrupted = true;
+            board_mic_end();
+            if (capture_active) status("note-finalizing", NULL);
+        }
+        finish_note_if_ready();
+    } else if (result.kind != STUDIO_VOICE) {
+        board_screen_studio_result(&result);
+    } else {
+        studio_transcript_pending = false;
+        const cJSON *text = cJSON_GetObjectItemCaseSensitive(result.data, "transcript");
+        if (cJSON_IsString(text) && text->valuestring[0] && strlen(text->valuestring) < sizeof(draft)) {
+            if (studio_voice_only) status("studio-draft-ready", text->valuestring);
+            else if (answer_recording) status("answer-draft-ready", text->valuestring);
+            else {
+                strlcpy(draft, text->valuestring, sizeof(draft));
+                status("draft-ready", draft);
+            }
+            const cJSON *inference = cJSON_GetObjectItemCaseSensitive(result.data, "inferenceMs");
+            const cJSON *server_end = cJSON_GetObjectItemCaseSensitive(result.data, "uploadEndedAt");
+            const cJSON *server_sent = cJSON_GetObjectItemCaseSensitive(result.data, "sentAt");
+            cJSON *frame = cJSON_CreateObject();
+            cJSON_AddStringToObject(frame, "type", "studio-voice-metrics");
+            cJSON_AddNumberToObject(frame, "releasedAt", studio_record_released / 1000.0);
+            cJSON_AddNumberToObject(frame, "connectedAt", result.connected_us / 1000.0);
+            cJSON_AddNumberToObject(frame, "uploadWrittenAt", result.upload_end_us / 1000.0);
+            cJSON_AddNumberToObject(frame, "responseReadAt", result.received_us / 1000.0);
+            cJSON_AddNumberToObject(frame, "frames", result.frames);
+            if (cJSON_IsNumber(server_end)) cJSON_AddNumberToObject(frame, "serverUploadEndedAt", server_end->valuedouble);
+            if (cJSON_IsNumber(server_sent)) cJSON_AddNumberToObject(frame, "serverSentAt", server_sent->valuedouble);
+            if (cJSON_IsNumber(inference)) cJSON_AddNumberToObject(frame, "inferenceMs", inference->valuedouble);
+            cJSON_Delete(studio_metrics);
+            studio_metrics = frame;
+            studio_metrics_received = result.received_us;
+            studio_metrics_release = studio_record_released;
+        } else if (result.data) {
+            status("no-transcript", "No speech recognized");
+        } else if (!strcmp(result.error, "recording-too-short")) {
+            status("recording-too-short", NULL);
+        } else {
+            status("studio-voice-unavailable", result.error);
+        }
+    }
+    cJSON_Delete(result.data);
+}
+#endif
+
+#if CONFIG_MAGEAI_YIXING_Y2
+static void y2_latch_power(bool enabled)
+{
+    ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_18, enabled));
+    ESP_ERROR_CHECK(gpio_hold_dis(GPIO_NUM_18));
+    ESP_ERROR_CHECK(gpio_hold_en(GPIO_NUM_18));
+}
+
+static void y2_power_key_task(void *arg)
+{
+    (void)arg;
+    const TickType_t poll = pdMS_TO_TICKS(25);
+    const TickType_t hold = pdMS_TO_TICKS(2000);
+    bool powered = true;
+    for (;;) {
+        // A press already in progress at boot is the one that powered the board on.
+        while (gpio_get_level(GPIO_NUM_21) == 0) vTaskDelay(poll);
+        while (gpio_get_level(GPIO_NUM_21) != 0) vTaskDelay(poll);
+        const TickType_t start = xTaskGetTickCount();
+        while (gpio_get_level(GPIO_NUM_21) == 0 && xTaskGetTickCount() - start < hold) {
+            vTaskDelay(poll);
+        }
+        const TickType_t duration = xTaskGetTickCount() - start;
+        if (duration < pdMS_TO_TICKS(50)) continue;
+        if (!powered) {
+            y2_latch_power(true);
+            powered = true;
+            board_screen_set_powered(true);
+        } else if (duration >= hold) {
+            powered = false;
+            y2_latch_power(false);
+            board_screen_set_powered(false);
+        } else {
+            board_screen_toggle();
+        }
+    }
+}
+#endif
+
+void app_main(void)
+{
+#if CONFIG_MAGEAI_YIXING_Y2
+    // Keep the Y2's battery supply latched as soon as the app starts.
+    const gpio_config_t power = {.pin_bit_mask = 1ULL << GPIO_NUM_18, .mode = GPIO_MODE_OUTPUT};
+    ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_18, 1));
+    ESP_ERROR_CHECK(gpio_config(&power));
+    y2_latch_power(true);
+#endif
+    setup_console();
+#if CONFIG_MAGEAI_DISPLAY_BOARD
+    board_battery_init();
+    setup_board();
+#endif
+#if CONFIG_MAGEAI_YIXING_Y2
+    const gpio_config_t power_key = {
+        .pin_bit_mask = 1ULL << GPIO_NUM_21, .mode = GPIO_MODE_INPUT, .pull_up_en = GPIO_PULLUP_ENABLE,
+    };
+    ESP_ERROR_CHECK(gpio_config(&power_key));
+    if (xTaskCreate(y2_power_key_task, "y2-power-key", 2048, NULL, 5, NULL) != pdPASS) {
+        status("power-key-error", "Unable to start the Y2 power key task");
+    }
+#endif
+#if CONFIG_MAGEAI_OTA_UPDATES
+    mageai_ota_validate_boot(screen_ready && microphone_ready && wifi_initialized);
+    unsigned last_ota_revision = 0;
+#endif
+    info();
+    size_t length = 0;
+    bool overflow = false;
+    for (;;) {
+#if CONFIG_MAGEAI_DISPLAY_BOARD
+        poll_wifi();
+        poll_studio();
+#if CONFIG_MAGEAI_OTA_UPDATES
+        const mageai_ota_status_t ota = mageai_ota_status();
+        if (ota.revision != last_ota_revision) {
+            last_ota_revision = ota.revision;
+            board_screen_ota_changed();
+            cJSON *frame = cJSON_CreateObject();
+            cJSON_AddStringToObject(frame, "type", "ota");
+            cJSON_AddNumberToObject(frame, "state", ota.state);
+            cJSON_AddStringToObject(frame, "version", ota.version);
+            cJSON_AddNumberToObject(frame, "progress", ota.percent);
+            if (ota.error) cJSON_AddStringToObject(frame, "error", esp_err_to_name(ota.error));
+            write_frame(frame);
+        }
+#endif
+        if (waiting_for && xTaskGetTickCount() - waiting_since >= waiting_limit) {
+            waiting_for = 0;
+            bool wifi = waiting_wifi;
+            bool transcript = waiting_transcript;
+            bool stop = waiting_stop;
+            bool choice = waiting_choice;
+            waiting_wifi = false;
+            waiting_wifi_poll = false;
+            waiting_transcript = false;
+            waiting_stop = false;
+            waiting_choice = false;
+            release_audio();
+            if (waiting_wifi_send) {
+                send_unconfirmed("");
+                monitor_current_session();
+            }
+            status("link-timeout", waiting_mutation ? "Delivery unknown. Refresh to check." :
+                wifi ? "Wi-Fi host did not respond" : "USB host did not respond");
+            if (transcript) status("transcription-error", "转写超时，请重新录音。");
+            if (stop) status("stop-rejected", "停止回执待核对。");
+            if (choice) status("choice-rejected", NULL);
+        }
+        screen_command_t screen_command;
+        if (screen_commands && xQueueReceive(screen_commands, &screen_command, 0) == pdTRUE) {
+            if (studio_transcript_pending && !studio_record_released && !strcmp(screen_command.line, "record-stop")) {
+                studio_record_released = screen_command.at_us;
+            }
+            command(screen_command.line);
+            free(screen_command.line);
+        }
+        recording_result_t recording;
+        if (recording_results && xQueueReceive(recording_results, &recording, 0) == pdTRUE) {
+            handle_recording(recording);
+        }
+#endif
+        int ch = getchar();
+        if (ch == EOF) {
+            clearerr(stdin);
+            vTaskDelay(1);
+            continue;
+        }
+        if (ch == '\n' || ch == '\r') {
+            if (overflow) {
+                status("line-too-long", NULL);
+            } else if (length > 0) {
+                input[length] = '\0';
+                process_line(input);
+            }
+            length = 0;
+            overflow = false;
+        } else if (ch == 0 || length + 1 >= sizeof(input)) {
+            overflow = true;
+        } else if (!overflow) {
+            input[length++] = (char)ch;
+        }
+    }
+}

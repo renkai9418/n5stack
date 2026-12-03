@@ -1,0 +1,850 @@
+#include "es3c40p_wifi.h"
+#include "es3c40p_portal.h"
+#include "es3c40p_relay.h"
+#if CONFIG_MAGEAI_OTA_UPDATES
+#include "mageai_ota.h"
+#endif
+
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "esp_event.h"
+#include "esp_heap_caps.h"
+#include "esp_http_client.h"
+#include "esp_netif.h"
+#include "esp_random.h"
+#include "esp_timer.h"
+#include "esp_wifi.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
+#include "lwip/inet.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+
+#define SETTINGS_NAMESPACE "mageai"
+#define SETTINGS_KEY "wifi_v1"
+#define KNOWN_KEY "wifi_known_v1"
+#define HTTP_RESPONSE_LIMIT (48 * 1024)
+#define DRAFT_LIMIT 1024
+#define SESSION_CONTEXT_MAX_AGE_US (300LL * 1000000)
+
+typedef struct {
+    char ssid[33];
+    char password[64];
+    char address[16];
+    uint16_t port;
+    char token[65];
+    char certificate[1024];
+} wifi_settings_t;
+
+typedef struct {
+    uint32_t seq;
+    char action[16];
+    char session[33];
+    char text[DRAFT_LIMIT];
+    uint8_t *pcm;
+    size_t bytes;
+    board_voice_stream_t *stream;
+} wifi_job_t;
+
+typedef struct {
+    char *bytes;
+    size_t length;
+} http_body_t;
+
+static wifi_settings_t settings;
+static bool configured;
+static esp_netif_t *ap_netif;
+static atomic_bool portal_active;
+static atomic_bool have_network;
+static atomic_bool portal_trial;
+static atomic_bool device_scan_done;
+static bool device_setup;
+static bool device_scanning;
+static portal_network_t candidate;
+static portal_network_t known_networks[BOARD_KNOWN_NETWORKS];
+static size_t known_count;
+static TickType_t setup_started;
+static TickType_t trial_started;
+static TickType_t saved_at;
+static bool saved;
+static atomic_bool online;
+static atomic_bool reconnect;
+static QueueHandle_t jobs;
+static QueueHandle_t results;
+static char previous_session[33];
+static char previous_request[47];
+
+static struct {
+    char session[33];
+    char turn[513];
+    double fence;
+    int64_t server_ms;
+    int64_t received_us;
+} session_context;
+
+static const char *field(const cJSON *json, const char *key)
+{
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(json, key);
+    return cJSON_IsString(item) ? item->valuestring : NULL;
+}
+
+static bool copy_field(char *dest, size_t limit, const cJSON *json, const char *key)
+{
+    const char *value = field(json, key);
+    if (!value || strlen(value) >= limit) {
+        return false;
+    }
+    strcpy(dest, value);
+    return true;
+}
+
+static bool private_address(const char *address)
+{
+    struct in_addr addr;
+    if (inet_pton(AF_INET, address, &addr) != 1) {
+        return false;
+    }
+    uint32_t ip = ntohl(addr.s_addr);
+    return (ip >> 24) == 10 || (ip >> 20) == 0xac1 || (ip >> 16) == 0xc0a8;
+}
+
+static bool operation_id_valid(const char *id)
+{
+    return id && strlen(id) == 46 && id[13] == '-' &&
+        strspn(id, "0123456789") == 13 && strspn(id + 14, "0123456789abcdef") == 32;
+}
+
+static esp_err_t save_settings(const wifi_settings_t *value)
+{
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open(SETTINGS_NAMESPACE, NVS_READWRITE, &nvs);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(nvs, SETTINGS_KEY, value, sizeof(*value));
+        if (err == ESP_OK) err = nvs_commit(nvs);
+        nvs_close(nvs);
+    }
+    return err;
+}
+
+static void load_known(nvs_handle_t nvs)
+{
+    size_t length = sizeof(known_networks);
+    if (nvs_get_blob(nvs, KNOWN_KEY, known_networks, &length) != ESP_OK ||
+        length != sizeof(known_networks)) return;
+    for (size_t i = 0; i < BOARD_KNOWN_NETWORKS; ++i) {
+        portal_network_t *network = &known_networks[i];
+        if (!network->ssid[0] || !memchr(network->ssid, 0, sizeof(network->ssid)) ||
+            !memchr(network->password, 0, sizeof(network->password))) break;
+        ++known_count;
+    }
+}
+
+static void remember_settings(void)
+{
+    if (!settings.ssid[0] ||
+        (known_count && !strcmp(known_networks[0].ssid, settings.ssid) &&
+        !strcmp(known_networks[0].password, settings.password))) return;
+
+    portal_network_t next[BOARD_KNOWN_NETWORKS] = {0};
+    strcpy(next[0].ssid, settings.ssid);
+    strcpy(next[0].password, settings.password);
+    size_t count = 1;
+    for (size_t i = 0; i < known_count && count < BOARD_KNOWN_NETWORKS; ++i) {
+        if (strcmp(known_networks[i].ssid, settings.ssid)) next[count++] = known_networks[i];
+    }
+    memcpy(known_networks, next, sizeof(known_networks));
+    known_count = count;
+    nvs_handle_t nvs;
+    if (nvs_open(SETTINGS_NAMESPACE, NVS_READWRITE, &nvs) == ESP_OK) {
+        if (nvs_set_blob(nvs, KNOWN_KEY, known_networks, sizeof(known_networks)) == ESP_OK) {
+            nvs_commit(nvs);
+        }
+        nvs_close(nvs);
+    }
+}
+
+void board_wifi_remember_connected(void)
+{
+    if (board_wifi_online()) remember_settings();
+}
+
+size_t board_wifi_known_count(void)
+{
+    return known_count;
+}
+
+static esp_err_t store_binding(wifi_settings_t *next, const cJSON *frame)
+{
+    const cJSON *port = cJSON_GetObjectItemCaseSensitive(frame, "port");
+    if (!copy_field(next->address, sizeof(next->address), frame, "address") || !private_address(next->address) ||
+        !copy_field(next->token, sizeof(next->token), frame, "token") || strlen(next->token) != 64 ||
+        strspn(next->token, "0123456789abcdef") != 64 ||
+        !copy_field(next->certificate, sizeof(next->certificate), frame, "certificate") ||
+        strncmp(next->certificate, "-----BEGIN CERTIFICATE-----\n", 28) ||
+        !strstr(next->certificate, "\n-----END CERTIFICATE-----") ||
+        !cJSON_IsNumber(port) || port->valuedouble < 1024 || port->valuedouble > 65535 ||
+        port->valuedouble != port->valueint) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    next->port = port->valueint;
+    return save_settings(next);
+}
+
+esp_err_t board_wifi_store(const cJSON *frame)
+{
+    wifi_settings_t next = {0};
+    if (!copy_field(next.ssid, sizeof(next.ssid), frame, "ssid") || !next.ssid[0] ||
+        !copy_field(next.password, sizeof(next.password), frame, "password") ||
+        (next.password[0] && strlen(next.password) < 8)) return ESP_ERR_INVALID_ARG;
+    return store_binding(&next, frame);
+}
+
+esp_err_t board_wifi_bind(const cJSON *frame)
+{
+    wifi_settings_t next = settings;
+    return next.ssid[0] ? store_binding(&next, frame) : ESP_ERR_INVALID_STATE;
+}
+
+esp_err_t board_wifi_clear(void)
+{
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open(SETTINGS_NAMESPACE, NVS_READWRITE, &nvs);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_erase_key(nvs, SETTINGS_KEY);
+    if (err == ESP_OK || err == ESP_ERR_NVS_NOT_FOUND) {
+        err = nvs_erase_key(nvs, KNOWN_KEY);
+    }
+    if (err == ESP_OK || err == ESP_ERR_NVS_NOT_FOUND) err = nvs_commit(nvs);
+    nvs_close(nvs);
+    return err == ESP_OK ? board_relay_clear() : err;
+}
+
+static void link_event(void *arg, esp_event_base_t event_base, int32_t event_id, void *data)
+{
+    (void)arg;
+    (void)data;
+    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_SCAN_DONE) {
+        atomic_store(&device_scan_done, true);
+    } else if (event_base == IP_EVENT) {
+        atomic_store(&online, event_id == IP_EVENT_STA_GOT_IP);
+    } else {
+        atomic_store(&online, false);
+        atomic_store(&reconnect, true);
+    }
+}
+
+static esp_err_t read_http(esp_http_client_event_t *event)
+{
+    if (event->event_id == HTTP_EVENT_ON_DATA) {
+        http_body_t *body = event->user_data;
+        if (body->length + event->data_len >= HTTP_RESPONSE_LIMIT) {
+            return ESP_ERR_INVALID_SIZE;
+        }
+        memcpy(body->bytes + body->length, event->data, event->data_len);
+        body->length += event->data_len;
+    }
+    return ESP_OK;
+}
+
+static cJSON *call(const char *path, const void *body, size_t size, const char *content_type,
+    bool mutation, wifi_result_t *result)
+{
+    if (board_relay_configured()) {
+        return board_relay_call(path, body, size, content_type, mutation, result, NULL);
+    }
+    char url[190];
+    snprintf(url, sizeof(url), "https://%s:%u/v1%s", settings.address, settings.port, path);
+    http_body_t incoming = {.bytes = heap_caps_malloc(HTTP_RESPONSE_LIMIT, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)};
+    if (!incoming.bytes) {
+        snprintf(result->error, sizeof(result->error), "Out of memory");
+        return NULL;
+    }
+
+    esp_http_client_config_t config = {
+        .url = url, .timeout_ms = 25000, .cert_pem = settings.certificate,
+        .common_name = "mageai-workstation", .disable_auto_redirect = true,
+        .event_handler = read_http, .user_data = &incoming, .buffer_size = 2048,
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&config);
+    if (!client) {
+        free(incoming.bytes);
+        snprintf(result->error, sizeof(result->error), "HTTPS unavailable");
+        return NULL;
+    }
+    char authorization[72];
+    snprintf(authorization, sizeof(authorization), "Bearer %s", settings.token);
+    esp_http_client_set_header(client, "Authorization", authorization);
+    if (body) {
+        esp_http_client_set_method(client, HTTP_METHOD_POST);
+        esp_http_client_set_header(client, "Content-Type", content_type);
+        esp_http_client_set_post_field(client, body, size);
+    }
+    esp_err_t err = esp_http_client_perform(client);
+    int status = esp_http_client_get_status_code(client);
+    esp_http_client_cleanup(client);
+    incoming.bytes[incoming.length] = '\0';
+    cJSON *response = err == ESP_OK ? cJSON_ParseWithLength(incoming.bytes, incoming.length + 1) : NULL;
+    free(incoming.bytes);
+
+    if (status >= 200 && status < 300 && cJSON_IsObject(response)) {
+        return response;
+    }
+    result->delivery_unknown = mutation && (err != ESP_OK || status >= 500 || (status >= 200 && status < 300));
+    const char *error = field(response, "error");
+    if (status == 401 && error && !strcmp(error, "unauthorized")) error = WIFI_WORKSTATION_UNPAIRED;
+    snprintf(result->error, sizeof(result->error), "%s",
+        result->delivery_unknown ? "Delivery unknown. Refresh history." :
+        error ? error : err != ESP_OK ? "Workstation unreachable over HTTPS" : "Invalid workstation reply");
+    cJSON_Delete(response);
+    return NULL;
+}
+
+static void remember_session_context(const char *session, const cJSON *snapshot)
+{
+    const cJSON *fence = cJSON_GetObjectItemCaseSensitive(snapshot, "fence");
+    const cJSON *time = cJSON_GetObjectItemCaseSensitive(snapshot, "serverTime");
+    if (!cJSON_IsNumber(fence) || fence->valuedouble < 0 || fence->valuedouble > 9007199254740991.0 ||
+        !cJSON_IsNumber(time) || time->valuedouble < 1e12 || time->valuedouble >= 1e13) {
+        session_context.session[0] = 0;
+        return;
+    }
+    const cJSON *turn = cJSON_GetObjectItemCaseSensitive(snapshot, "turn");
+    const char *turn_id = field(turn, "turnId");
+    strlcpy(session_context.session, session, sizeof(session_context.session));
+    strlcpy(session_context.turn,
+        turn_id && strlen(turn_id) < sizeof(session_context.turn) ? turn_id : "",
+        sizeof(session_context.turn));
+    session_context.fence = fence->valuedouble;
+    session_context.server_ms = (int64_t)time->valuedouble;
+    session_context.received_us = esp_timer_get_time();
+}
+
+static cJSON *history(const char *session, wifi_result_t *result)
+{
+    char path[70];
+    snprintf(path, sizeof(path), "/sessions/%s/history?compact=1", session);
+    cJSON *snapshot = call(path, NULL, 0, NULL, false, result);
+    if (snapshot) remember_session_context(session, snapshot);
+    return snapshot;
+}
+
+static bool session_context_ready(const char *session, bool need_turn)
+{
+    return session_context.session[0] && !strcmp(session, session_context.session) &&
+        esp_timer_get_time() - session_context.received_us < SESSION_CONTEXT_MAX_AGE_US &&
+        (!need_turn || session_context.turn[0]);
+}
+
+static bool ensure_session_context(const char *session, bool need_turn, wifi_result_t *result)
+{
+    if (session_context_ready(session, need_turn)) return true;
+    cJSON *snapshot = history(session, result);
+    if (!snapshot) return false;
+    cJSON_Delete(snapshot);
+    if (session_context_ready(session, need_turn)) return true;
+    strlcpy(result->error, need_turn ? "No active turn" : "Session unavailable", sizeof(result->error));
+    return false;
+}
+
+static cJSON *call_mutation(const char *path, const char *body, wifi_result_t *result)
+{
+    cJSON *reply = call(path, body, strlen(body), "application/json", true, result);
+    if (!reply && !strcmp(result->error, "stale-workstation")) {
+        session_context.session[0] = 0;
+    }
+    return reply;
+}
+
+static cJSON *mutate(const wifi_job_t *job, wifi_result_t *result)
+{
+    const bool is_send = !strcmp(job->action, "send");
+    if (!ensure_session_context(job->session, !is_send, result)) return NULL;
+    const int64_t server_ms = session_context.server_ms +
+        (esp_timer_get_time() - session_context.received_us) / 1000;
+    if (server_ms < 1000000000000LL || server_ms >= 10000000000000LL) {
+        strlcpy(result->error, "Session unavailable", sizeof(result->error));
+        return NULL;
+    }
+    char id[47];
+    snprintf(id, sizeof(id), "%lld-%08lx%08lx%08lx%08lx", (long long)server_ms,
+        (unsigned long)esp_random(), (unsigned long)esp_random(),
+        (unsigned long)esp_random(), (unsigned long)esp_random());
+    cJSON *payload = cJSON_CreateObject();
+    cJSON_AddStringToObject(payload, "requestId", id);
+    cJSON_AddNumberToObject(payload, "fence", session_context.fence);
+    cJSON_AddStringToObject(payload, is_send ? "text" : "turnId", is_send ? job->text : session_context.turn);
+    char *body = cJSON_PrintUnformatted(payload);
+    cJSON_Delete(payload);
+    if (!body) {
+        snprintf(result->error, sizeof(result->error), "Out of memory");
+        return NULL;
+    }
+    if (is_send) {
+        strcpy(previous_session, job->session);
+        strcpy(previous_request, id);
+        strcpy(result->request_id, id);
+    }
+    char path[70];
+    snprintf(path, sizeof(path), "/sessions/%s/%s", job->session, job->action);
+    cJSON *reply = call_mutation(path, body, result);
+    if (reply || result->delivery_unknown) session_context.turn[0] = 0;
+    cJSON_free(body);
+    return reply;
+}
+
+static cJSON *process_job(const wifi_job_t *job, wifi_result_t *result)
+{
+    if (!atomic_load(&online)) {
+        snprintf(result->error, sizeof(result->error), "Wi-Fi offline");
+        return NULL;
+    }
+    if (!strcmp(job->action, "list")) {
+        return call("/sessions?view=workbench", NULL, 0, NULL, false, result);
+    }
+    if (!strcmp(job->action, "ping")) {
+        return call("/device", NULL, 0, NULL, false, result);
+    }
+    if (!strcmp(job->action, "history")) {
+        return history(job->session, result);
+    }
+    if (!strcmp(job->action, "send") || !strcmp(job->action, "cancel")) {
+        return mutate(job, result);
+    }
+    char path[110];
+    if (!strcmp(job->action, "choice")) {
+        const size_t length = strlen(job->text);
+        const bool written = length > 26 && job->text[25] == 't';
+        if (length < 26 || job->text[24] != ':' || strspn(job->text, "0123456789abcdef") != 24 ||
+            (written ? length - 26 > BOARD_ANSWER_MAX_BYTES :
+             length != 26 || job->text[25] < '0' || job->text[25] > '2')) {
+            snprintf(result->error, sizeof(result->error), "Invalid choice");
+            return NULL;
+        }
+        if (!ensure_session_context(job->session, false, result)) return NULL;
+        char id[25];
+        memcpy(id, job->text, 24);
+        id[24] = '\0';
+        cJSON *request = cJSON_CreateObject();
+        cJSON_AddNumberToObject(request, "fence", session_context.fence);
+        cJSON_AddStringToObject(request, "choiceId", id);
+        if (written) cJSON_AddStringToObject(request, "text", job->text + 26);
+        else cJSON_AddNumberToObject(request, "option", job->text[25] - '0');
+        char *payload = cJSON_PrintUnformatted(request);
+        cJSON_Delete(request);
+        if (!payload) return NULL;
+        snprintf(path, sizeof(path), "/sessions/%s/choice", job->session);
+        cJSON *reply = call_mutation(path, payload, result);
+        cJSON_free(payload);
+        return reply;
+    }
+    if (!strcmp(job->action, "transcribe")) {
+        if (job->stream) {
+            return board_relay_call("/transcribe", NULL, 0, NULL, false, result, job->stream);
+        }
+        cJSON *reply = call("/transcribe", job->pcm, job->bytes, "application/octet-stream", false, result);
+        if (!reply && job->session[0] && strcmp(result->error, "not-found") == 0) {
+            snprintf(path, sizeof(path), "/sessions/%s/transcribe", job->session);
+            return call(path, job->pcm, job->bytes, "application/octet-stream", false, result);
+        }
+        return reply;
+    }
+    if (!strcmp(job->action, "receipt")) {
+        const char *id = job->text[0] ? job->text :
+            strcmp(job->session, previous_session) == 0 ? previous_request : NULL;
+        if (operation_id_valid(id)) {
+            snprintf(path, sizeof(path), "/sessions/%s/receipt?requestId=%s", job->session, id);
+            return call(path, NULL, 0, NULL, false, result);
+        }
+    }
+    snprintf(result->error, sizeof(result->error), "No matching request");
+    return NULL;
+}
+
+static void network_task(void *arg)
+{
+    (void)arg;
+    TickType_t retry_at = xTaskGetTickCount() - pdMS_TO_TICKS(2000);
+    for (;;) {
+#if CONFIG_MAGEAI_OTA_UPDATES
+        mageai_ota_process();
+#endif
+        if (!board_wifi_online()) {
+            session_context.session[0] = 0;
+            if (board_relay_connected()) board_relay_disconnect();
+        }
+        TickType_t now = xTaskGetTickCount();
+        bool allow_connect = atomic_load(&portal_active) ? atomic_load(&portal_trial) : atomic_load(&have_network);
+        if (allow_connect && now - retry_at >= pdMS_TO_TICKS(2000) && atomic_exchange(&reconnect, false)) {
+            retry_at = now;
+            if (esp_wifi_connect() != ESP_OK) {
+                atomic_store(&reconnect, true);
+            }
+        }
+        wifi_job_t *job;
+        if (xQueueReceive(jobs, &job, pdMS_TO_TICKS(250)) == pdTRUE) {
+            wifi_result_t result = {.seq = job->seq};
+            strcpy(result.action, job->action);
+            result.data = process_job(job, &result);
+            if (job->stream && !result.data) atomic_store(&job->stream->cancelled, true);
+            board_voice_stream_release(job->stream);
+            free(job->pcm);
+            free(job);
+            if (xQueueSend(results, &result, pdMS_TO_TICKS(500)) != pdTRUE) {
+                cJSON_Delete(result.data);
+            }
+        }
+    }
+}
+
+static esp_err_t set_network(const char *ssid, const char *password)
+{
+    wifi_config_t config = {0};
+    memcpy(config.sta.ssid, ssid, strlen(ssid));
+    memcpy(config.sta.password, password, strlen(password));
+    config.sta.threshold.authmode = password[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+    config.sta.pmf_cfg.capable = true;
+    config.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
+    return esp_wifi_set_config(WIFI_IF_STA, &config);
+}
+
+esp_err_t board_wifi_init(void)
+{
+    esp_err_t err = nvs_flash_init();
+    if (err != ESP_OK) return err;
+    nvs_handle_t nvs;
+    err = nvs_open(SETTINGS_NAMESPACE, NVS_READONLY, &nvs);
+    if (err == ESP_OK) {
+        size_t length = sizeof(settings);
+        err = nvs_get_blob(nvs, SETTINGS_KEY, &settings, &length);
+        load_known(nvs);
+        nvs_close(nvs);
+        if (err == ESP_OK && length != sizeof(settings)) return ESP_ERR_INVALID_SIZE;
+    }
+    if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) return err;
+    // Migrate the single network saved by earlier firmware, even when it is currently unreachable.
+    if (!known_count && settings.ssid[0]) remember_settings();
+    configured = settings.token[0] != 0;
+    board_relay_load();
+    atomic_store(&have_network, settings.ssid[0] != 0);
+    if ((err = esp_netif_init()) != ESP_OK || (err = esp_event_loop_create_default()) != ESP_OK) {
+        return err;
+    }
+    if (!esp_netif_create_default_wifi_sta()) return ESP_ERR_NO_MEM;
+    const wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
+    if ((err = esp_wifi_init(&init)) != ESP_OK ||
+        (err = esp_wifi_set_storage(WIFI_STORAGE_RAM)) != ESP_OK ||
+        (err = esp_wifi_set_mode(WIFI_MODE_STA)) != ESP_OK) {
+        return err;
+    }
+    if ((settings.ssid[0] && (err = set_network(settings.ssid, settings.password)) != ESP_OK) ||
+        (err = esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_START, link_event, NULL)) != ESP_OK ||
+        (err = esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, link_event, NULL)) != ESP_OK ||
+        (err = esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_SCAN_DONE, link_event, NULL)) != ESP_OK ||
+        (err = esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, link_event, NULL)) != ESP_OK ||
+        (err = esp_event_handler_register(IP_EVENT, IP_EVENT_STA_LOST_IP, link_event, NULL)) != ESP_OK) {
+        return err;
+    }
+    jobs = xQueueCreate(1, sizeof(wifi_job_t *));
+    results = xQueueCreate(2, sizeof(wifi_result_t));
+    if (!jobs || !results || xTaskCreate(network_task, "mageai-wifi", 10240, NULL, 4, NULL) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+    return esp_wifi_start();
+}
+
+bool board_wifi_has_network(void)
+{
+    return atomic_load(&have_network);
+}
+
+bool board_wifi_setup_active(void)
+{
+    return atomic_load(&portal_active);
+}
+
+esp_err_t board_wifi_setup_start(wifi_setup_info_t *info)
+{
+    if (!jobs || board_wifi_setup_active()) return ESP_ERR_INVALID_STATE;
+    if (!ap_netif) ap_netif = esp_netif_create_default_wifi_ap();
+    if (!ap_netif) return ESP_ERR_NO_MEM;
+
+    uint8_t mac[6];
+    esp_err_t err = esp_wifi_get_mac(WIFI_IF_AP, mac);
+    if (err != ESP_OK) return err;
+    snprintf(info->ssid, sizeof(info->ssid), "Relay-%02X%02X", mac[4], mac[5]);
+    snprintf(info->password, sizeof(info->password), "%08lx%04lx", (unsigned long)esp_random(), (unsigned long)(esp_random() & 0xffff));
+    wifi_config_t ap = {.ap = {.channel = 1, .max_connection = 2, .authmode = WIFI_AUTH_WPA2_PSK}};
+    strcpy((char *)ap.ap.ssid, info->ssid);
+    strcpy((char *)ap.ap.password, info->password);
+    board_wifi_remember_connected();
+    const char *names[BOARD_KNOWN_NETWORKS] = {0};
+    for (size_t i = 0; i < known_count; ++i) names[i] = known_networks[i].ssid;
+    device_setup = false;
+    saved = false;
+    atomic_store(&portal_active, true);
+    atomic_store(&portal_trial, false);
+    atomic_store(&online, false);
+    esp_wifi_stop();
+    esp_netif_dns_info_t dns = {.ip = {.type = ESP_IPADDR_TYPE_V4}};
+    dns.ip.u_addr.ip4.addr = inet_addr("192.168.4.1");
+    uint8_t offer_dns = 2;
+    esp_netif_dhcps_option(ap_netif, ESP_NETIF_OP_SET, ESP_NETIF_DOMAIN_NAME_SERVER, &offer_dns, sizeof(offer_dns));
+    esp_netif_set_dns_info(ap_netif, ESP_NETIF_DNS_MAIN, &dns);
+    if ((err = esp_wifi_set_mode(WIFI_MODE_APSTA)) != ESP_OK ||
+        (err = esp_wifi_set_config(WIFI_IF_AP, &ap)) != ESP_OK ||
+        (err = esp_wifi_start()) != ESP_OK ||
+        (err = board_portal_start(names, known_count)) != ESP_OK) {
+        board_wifi_setup_stop();
+        return err;
+    }
+    setup_started = xTaskGetTickCount();
+    return ESP_OK;
+}
+
+esp_err_t board_wifi_setup_stop(void)
+{
+    if (!board_wifi_setup_active()) return ESP_OK;
+    if (device_setup) {
+        if (device_scanning) esp_wifi_scan_stop();
+        esp_wifi_clear_ap_list();
+        device_scanning = false;
+        device_setup = false;
+    } else board_portal_stop();
+    atomic_store(&portal_trial, false);
+    atomic_store(&online, false);
+    esp_err_t err = esp_wifi_stop();
+    if (err == ESP_OK || err == ESP_ERR_WIFI_NOT_STARTED) {
+        err = esp_wifi_set_mode(WIFI_MODE_STA);
+    }
+    if (err == ESP_OK && settings.ssid[0]) {
+        err = set_network(settings.ssid, settings.password);
+    }
+    if (err == ESP_OK) err = esp_wifi_start();
+    atomic_store(&portal_active, false);
+    atomic_store(&reconnect, err == ESP_OK && settings.ssid[0]);
+    memset(&candidate, 0, sizeof(candidate));
+    return err;
+}
+
+esp_err_t board_wifi_device_scan(void)
+{
+    if (!jobs || (board_wifi_setup_active() && (!device_setup || device_scanning ||
+        atomic_load(&portal_trial)))) return ESP_ERR_INVALID_STATE;
+    if (!device_setup) {
+        board_wifi_remember_connected();
+        device_setup = true;
+        saved = false;
+        atomic_store(&portal_active, true);
+        atomic_store(&portal_trial, false);
+        atomic_store(&online, false);
+        esp_err_t err = esp_wifi_stop();
+        if (err == ESP_OK || err == ESP_ERR_WIFI_NOT_STARTED) err = esp_wifi_start();
+        if (err != ESP_OK) {
+            board_wifi_setup_stop();
+            return err;
+        }
+    }
+    setup_started = xTaskGetTickCount();
+    atomic_store(&device_scan_done, false);
+    const wifi_scan_config_t scan = {
+        .scan_type = WIFI_SCAN_TYPE_ACTIVE, .scan_time.active = {.min = 30, .max = 75},
+    };
+    const esp_err_t err = esp_wifi_scan_start(&scan, false);
+    device_scanning = err == ESP_OK;
+    return err;
+}
+
+bool board_wifi_device_scan_result(board_wifi_network_t *networks, size_t *count)
+{
+    if (!device_setup || !device_scanning || !atomic_exchange(&device_scan_done, false)) return false;
+    device_scanning = false;
+    *count = 0;
+    uint16_t available = BOARD_WIFI_SCAN_MAX * 3;
+    wifi_ap_record_t *aps = calloc(available, sizeof(*aps));
+    if (!aps || esp_wifi_scan_get_ap_records(&available, aps) != ESP_OK) {
+        esp_wifi_clear_ap_list();
+        free(aps);
+        return true;
+    }
+    for (uint16_t i = 0; i < available && *count < BOARD_WIFI_SCAN_MAX; ++i) {
+        const char *ssid = (const char *)aps[i].ssid;
+        if (!ssid[0]) continue;
+        bool duplicate = false;
+        for (size_t j = 0; j < *count; ++j) {
+            if (!strcmp(ssid, networks[j].ssid)) duplicate = true;
+        }
+        if (duplicate) continue;
+        strlcpy(networks[*count].ssid, ssid, sizeof(networks[*count].ssid));
+        networks[(*count)++].secured = aps[i].authmode != WIFI_AUTH_OPEN;
+    }
+    free(aps);
+    return true;
+}
+
+static esp_err_t begin_trial(TickType_t now)
+{
+    atomic_store(&online, false);
+    atomic_store(&reconnect, false);
+    esp_wifi_disconnect();
+    esp_err_t err = set_network(candidate.ssid, candidate.password);
+    if (err != ESP_OK) return err;
+    trial_started = now;
+    atomic_store(&portal_trial, true);
+    atomic_store(&reconnect, true);
+    return ESP_OK;
+}
+
+esp_err_t board_wifi_device_connect(const char *ssid, const char *password)
+{
+    if (!device_setup || device_scanning || atomic_load(&portal_trial)) return ESP_ERR_INVALID_STATE;
+    const size_t password_bytes = strlen(password);
+    if (!ssid[0] || strlen(ssid) >= sizeof(candidate.ssid) || password_bytes >= sizeof(candidate.password) ||
+        (password_bytes && password_bytes < 8)) return ESP_ERR_INVALID_ARG;
+    strlcpy(candidate.ssid, ssid, sizeof(candidate.ssid));
+    strlcpy(candidate.password, password, sizeof(candidate.password));
+    setup_started = xTaskGetTickCount();
+    return begin_trial(setup_started);
+}
+
+const char *board_wifi_setup_poll(char *message, size_t capacity)
+{
+    if (!board_wifi_setup_active()) return NULL;
+    TickType_t now = xTaskGetTickCount();
+    if (saved && now - saved_at >= pdMS_TO_TICKS(3000)) {
+        esp_err_t err = board_wifi_setup_stop();
+        snprintf(message, capacity, "%s",
+            err == ESP_OK ? "Wi-Fi saved | Reconnecting..." : "Wi-Fi saved | Restart failed");
+        return "wifi-setup-closed";
+    }
+    if (!saved && now - setup_started >= pdMS_TO_TICKS(300000)) {
+        const bool local = device_setup;
+        esp_err_t err = board_wifi_setup_stop();
+        snprintf(message, capacity, "%s",
+            err == ESP_OK ? "Wi-Fi setup closed" : "Wi-Fi restart failed");
+        return local ? "wifi-device-closed" : "wifi-setup-closed";
+    }
+    portal_submission_t submission;
+    if (!device_setup && !saved && board_portal_take(&submission)) {
+        if (submission.saved_index >= 0) {
+            if ((size_t)submission.saved_index >= known_count) {
+                board_portal_state("请选择已保存的网络。", false);
+                return NULL;
+            }
+            candidate = known_networks[submission.saved_index];
+        } else {
+            candidate = submission.network;
+        }
+        const esp_err_t err = begin_trial(now);
+        if (err != ESP_OK) {
+            board_portal_state("无法使用此配置，请修改后重试。", false);
+        }
+        return NULL;
+    }
+    char connected[sizeof(candidate.ssid)];
+    if (atomic_load(&portal_trial) && board_wifi_ssid(connected, sizeof(connected)) &&
+        !strcmp(connected, candidate.ssid)) {
+        wifi_settings_t next = settings;
+        strcpy(next.ssid, candidate.ssid);
+        strcpy(next.password, candidate.password);
+        if (save_settings(&next) == ESP_OK) {
+            settings = next;
+            board_wifi_remember_connected();
+            atomic_store(&have_network, true);
+            atomic_store(&portal_trial, false);
+            if (device_setup) {
+                const esp_err_t err = board_wifi_setup_stop();
+                snprintf(message, capacity, "%s", err == ESP_OK ? "Wi-Fi 已保存" : "Wi-Fi 已保存，重连失败");
+                return "wifi-device-saved";
+            }
+            saved = true;
+            saved_at = now;
+            board_portal_state("连接成功，Wi-Fi 已保存。", true);
+        } else {
+            atomic_store(&portal_trial, false);
+            esp_wifi_disconnect();
+            if (device_setup) {
+                snprintf(message, capacity, "%s", "无法保存 Wi-Fi");
+                return "wifi-device-failed";
+            }
+            board_portal_state("无法保存配置，旧网络保留。", false);
+        }
+    } else if (atomic_load(&portal_trial) && now - trial_started >= pdMS_TO_TICKS(device_setup ? 25000 : 60000)) {
+        atomic_store(&portal_trial, false);
+        esp_wifi_disconnect();
+        if (device_setup) {
+            snprintf(message, capacity, "%s", "连接失败，请检查密码");
+            return "wifi-device-failed";
+        }
+        board_portal_state("连接失败，旧网络未修改。请检查密码或确认热点已打开。", false);
+    }
+    return NULL;
+}
+
+bool board_wifi_configured(void)
+{
+    return configured || board_relay_configured();
+}
+
+bool board_wifi_online(void)
+{
+    return atomic_load(&online);
+}
+
+bool board_wifi_ip(char *address, size_t capacity)
+{
+    esp_netif_t *station = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    esp_netif_ip_info_t ip;
+    return board_wifi_online() && station && esp_netif_get_ip_info(station, &ip) == ESP_OK &&
+        inet_ntop(AF_INET, &ip.ip.addr, address, capacity) != NULL;
+}
+
+bool board_wifi_ssid(char *ssid, size_t capacity)
+{
+    wifi_ap_record_t ap;
+    if (!capacity || !board_wifi_online() || esp_wifi_sta_get_ap_info(&ap) != ESP_OK) return false;
+    size_t length = strnlen((const char *)ap.ssid, sizeof(ap.ssid));
+    if (!length || length >= capacity) return false;
+    memcpy(ssid, ap.ssid, length);
+    ssid[length] = 0;
+    return true;
+}
+
+bool board_wifi_submit(uint32_t seq, const char *action, const char *session, const char *text,
+    uint8_t *pcm, size_t bytes, board_voice_stream_t *stream)
+{
+    if (board_wifi_setup_active() || !board_wifi_online() || !jobs || (text && strlen(text) >= DRAFT_LIMIT)) {
+        return false;
+    }
+    wifi_job_t *job = calloc(1, sizeof(*job));
+    if (!job) {
+        return false;
+    }
+    job->seq = seq;
+    snprintf(job->action, sizeof(job->action), "%s", action);
+    snprintf(job->session, sizeof(job->session), "%s", session);
+    if (text) {
+        strcpy(job->text, text);
+    }
+    job->pcm = pcm;
+    job->bytes = bytes;
+    job->stream = stream;
+    if (stream) board_voice_stream_retain(stream);
+    if (xQueueSend(jobs, &job, 0) == pdTRUE) {
+        return true;
+    }
+    board_voice_stream_release(stream);
+    free(job);
+    return false;
+}
+
+bool board_wifi_take_result(wifi_result_t *result)
+{
+    return results && xQueueReceive(results, result, 0) == pdTRUE;
+}

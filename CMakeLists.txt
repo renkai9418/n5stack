@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.16)
+include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+idf_build_set_property(MINIMAL_BUILD ON)
+if(DEFINED MAGEAI_RELEASE_VERSION)
+    set(PROJECT_VER "${MAGEAI_RELEASE_VERSION}")
+endif()
+project(mageai_devboard)

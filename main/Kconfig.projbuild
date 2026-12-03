@@ -1,0 +1,31 @@
+menu "Relay dev board"
+
+choice MAGEAI_BOARD
+    prompt "Board"
+    default MAGEAI_BOARD_GENERIC
+
+    config MAGEAI_BOARD_GENERIC
+        bool "Serial-only ESP32-S3"
+
+    config MAGEAI_ES3C40P
+        bool "LCDWiki ES3C40P"
+
+    config MAGEAI_YIXING_Y2
+        bool "Yixing Y2"
+endchoice
+
+config MAGEAI_DISPLAY_BOARD
+    bool
+    default y if MAGEAI_ES3C40P || MAGEAI_YIXING_Y2
+
+config MAGEAI_OTA_UPDATES
+    bool "Relay Studio firmware updates"
+    depends on MAGEAI_DISPLAY_BOARD
+    default n
+
+config MAGEAI_PAIRING_ORIGIN
+    string "Cloud device pairing origin"
+    depends on MAGEAI_DISPLAY_BOARD
+    default "https://aistudio.gadgetlabs.cn"
+
+endmenu

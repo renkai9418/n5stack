@@ -1,0 +1,16 @@
+/build*/
+/sdkconfig
+/sdkconfig.old
+__pycache__/
+
+/managed_components/
+/releases/
+/main/fonts/mageai_cjk_16.c
+*.bin
+*.elf
+*.map
+*.pem
+*.key
+*.pfx
+*.p12
+.env
