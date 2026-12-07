@@ -108,6 +108,8 @@ python tools/provision_relay.py /dev/cu.usbmodemXXXX /private/path/device-pairin
 
 ## 义星 Y2 屏幕板
 
+供应商小智原厂板首次迁移至 v1.0.23，可参考[本地迁移步骤与实机验收记录](docs/yixing-y2-supplier-migration.md)。
+
 义星 Y2 使用 ST7789 240 × 320 屏幕、FT6336 触控和数字 I²S 麦克风。使用 ESP-IDF v5.5.2 在仓库根目录单独构建。把示例中的 `COM3` 换成这块 Y2 实际的 USB 串口。
 
 ```powershell
