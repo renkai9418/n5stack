@@ -66,6 +66,9 @@ void board_screen_request(const char *action, bool wifi, bool quiet, const char 
 void board_screen_navigate(const char *session);
 void board_screen_record(const cJSON *record);
 void board_screen_studio_result(const studio_result_t *result);
+unsigned board_screen_app_import_session(void);
+void board_screen_app_import_link(unsigned session, const char *url);
+bool board_screen_app_import_preview(unsigned session, cJSON *app);
 bool board_screen_note_can_start(void);
 bool board_screen_note_append(const char *text);
 int64_t board_screen_benchmark(unsigned frames);

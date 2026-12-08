@@ -25,6 +25,7 @@
 #include "esp_timer.h"
 #include "es3c40p_strings.h"
 #include "es3c40p_wifi.h"
+#include "mageai_app_import.h"
 #if CONFIG_MAGEAI_OTA_UPDATES
 #include "mageai_ota.h"
 #endif
@@ -272,7 +273,7 @@ typedef enum {
     SHELL_HOME, SHELL_AGENT, SHELL_USAGE, SHELL_SETTINGS, SHELL_WIFI, SHELL_WORKSTATION,
     SHELL_WIFI_DEVICE, SHELL_WIFI_PASSWORD,
     SHELL_LANGUAGE, SHELL_TIME_ZONE, SHELL_SCREEN_IDLE, SHELL_ABOUT, SHELL_STORE, SHELL_APP, SHELL_REMOVE, SHELL_TIMER,
-    SHELL_STUDIO_VOICE, SHELL_NOTE_HISTORY, SHELL_NOTE_DETAIL, SHELL_STUDIO_APP, SHELL_STUDIO_RUN,
+    SHELL_STUDIO_VOICE, SHELL_NOTE_HISTORY, SHELL_NOTE_DETAIL, SHELL_STUDIO_APP, SHELL_STUDIO_RUN, SHELL_APP_IMPORT,
 } shell_page_t;
 
 typedef struct {
@@ -344,11 +345,17 @@ static lv_obj_t *shell;
 static lv_obj_t *wifi_settings_label;
 static lv_obj_t *timer_value;
 static bool timer_installed;
-static bool installed_tab;
+static bool installed_tab = true;
 static cJSON *studio_catalog;
 static cJSON *studio_installed;
 static cJSON *studio_app;
 static char studio_slug[33];
+#define APP_IMPORT_TIMEOUT_US (180 * 1000000LL)
+static atomic_uint app_import_session;
+static int64_t app_import_deadline;
+static char app_import_url[APP_IMPORT_URL_BYTES];
+static bool app_import_link_ready;
+static cJSON *app_import_package;
 #define NOTE_TEXT_LIMIT (64 * 1024)
 #define NOTE_PAGE_BYTES 1440
 static char *studio_note;
@@ -388,7 +395,6 @@ static void open_choice_sheet(lv_event_t *event);
 static void choice_keyboard_event(lv_event_t *event);
 static const char *field(const cJSON *record, const char *name);
 static const char *studio_text(const cJSON *app, const char *name);
-static bool studio_package_valid(const cJSON *app);
 static void open_launcher_app(lv_event_t *event);
 static void disable_control(lv_obj_t *control, bool disabled);
 #if CONFIG_MAGEAI_ES3C40P
@@ -520,6 +526,17 @@ static void label_width(lv_obj_t *obj, lv_label_long_mode_t mode)
 {
     lv_obj_set_width(obj, lv_pct(100));
     lv_label_set_long_mode(obj, mode);
+}
+
+static void draw_qr(lv_obj_t *parent, const char *payload, int size, int border)
+{
+    lv_obj_t *qr = lv_qrcode_create(parent);
+    lv_qrcode_set_size(qr, size);
+    lv_qrcode_set_dark_color(qr, lv_color_black());
+    lv_qrcode_set_light_color(qr, lv_color_white());
+    lv_obj_set_style_border_width(qr, border, 0);
+    lv_obj_set_style_border_color(qr, lv_color_white(), 0);
+    if (lv_qrcode_update(qr, payload, strlen(payload)) != LV_RESULT_OK) lv_obj_delete(qr);
 }
 
 static lv_obj_t *column(lv_obj_t *parent, int32_t gap)
@@ -738,7 +755,7 @@ static void update_battery(lv_timer_t *timer)
 static void check_screen_idle(void)
 {
     if (screen_awake && screen_idle_seconds && !physical_touch.down && !simulated_touch.down &&
-        !recording_active && !panel_test_timer &&
+        !recording_active && !panel_test_timer && shell_page != SHELL_APP_IMPORT &&
         esp_timer_get_time() - screen_activity_us >= (int64_t)screen_idle_seconds * 1000000) {
         set_screen_awake(false);
     }
@@ -748,6 +765,10 @@ static void update_clock(lv_timer_t *timer)
 {
     (void)timer;
     update_clock_label();
+    if (shell_page == SHELL_APP_IMPORT && esp_timer_get_time() >= app_import_deadline) {
+        show_shell(SHELL_STORE);
+        if (screen_awake) show_toast("导入已超时", NULL, WARN_SOFT);
+    }
     const int64_t remaining_us = timer_end_us - esp_timer_get_time();
     if (studio_timer_end_us) {
         const int64_t remaining = studio_timer_end_us - esp_timer_get_time();
@@ -978,7 +999,7 @@ static void render_launcher(void)
     const int inset = (label_width_px - tile_size) / 2;
     const cJSON *item;
     cJSON_ArrayForEach(item, studio_installed) {
-        if (!studio_package_valid(item)) continue;
+        if (!board_app_package_valid(item)) continue;
         lv_obj_t *shortcut = column(grid, 4);
         lv_obj_set_size(shortcut, label_width_px, LV_SIZE_CONTENT);
         lv_obj_set_flex_align(shortcut, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START);
@@ -1147,34 +1168,6 @@ static const char *studio_text(const cJSON *app, const char *name)
     return field(app, name);
 }
 
-static bool studio_package_valid(const cJSON *app)
-{
-    const cJSON *version = cJSON_GetObjectItemCaseSensitive(app, "version");
-    if (!cJSON_IsObject(app) || !field(app, "slug")[0] || strlen(field(app, "slug")) > 32 ||
-        !field(app, "title")[0] || strlen(field(app, "title")) > 72 ||
-        !cJSON_IsNumber(version) || version->valueint < 1) return false;
-    const char *kind = field(app, "kind");
-    if (!strcmp(kind, "page")) return field(app, "content")[0] && strlen(field(app, "content")) <= 1200;
-    if (!strcmp(kind, "tile-stack")) return true;
-    if (!strcmp(kind, "merge-2048")) return !strcmp(field(app, "slug"), "mageai-2048");
-#if CONFIG_MAGEAI_ES3C40P
-    if (!strcmp(kind, "sd-text")) return !strcmp(field(app, "slug"), "mageai-sd-text");
-    if (!strcmp(kind, "sd-images")) return !strcmp(field(app, "slug"), "mageai-sd-images");
-#endif
-    if (!strcmp(kind, "reader")) {
-        const cJSON *pages = cJSON_GetObjectItemCaseSensitive(app, "pages");
-        const int count = cJSON_GetArraySize(pages);
-        if (!cJSON_IsArray(pages) || count < 2 || count > 8) return false;
-        const cJSON *page;
-        cJSON_ArrayForEach(page, pages) {
-            if (!cJSON_IsString(page) || !page->valuestring[0] || strlen(page->valuestring) > 360) return false;
-        }
-        return true;
-    }
-    const cJSON *seconds = cJSON_GetObjectItemCaseSensitive(app, "seconds");
-    return !strcmp(kind, "timer") && cJSON_IsNumber(seconds) && seconds->valueint >= 5 && seconds->valueint <= 7200;
-}
-
 static void request_catalog(unsigned before)
 {
     if (studio_catalog_state == FETCH_PENDING) return;
@@ -1212,7 +1205,7 @@ static void request_studio_app(void)
 static void open_launcher_app(lv_event_t *event)
 {
     const char *slug = lv_event_get_user_data(event);
-    if (!slug || !studio_package_valid(installed_package(slug)) || !select_studio_slug(slug)) return;
+    if (!slug || !board_app_package_valid(installed_package(slug)) || !select_studio_slug(slug)) return;
     studio_run_parent = SHELL_HOME;
     show_shell(SHELL_STUDIO_RUN);
 }
@@ -1299,44 +1292,47 @@ static void reader_key(const char *slug, char key[16])
     snprintf(key, 16, "r%012llx", (unsigned long long)(hash & UINT64_C(0xffffffffffff)));
 }
 
-static bool save_studio_app(bool install)
+static esp_err_t save_studio_app(const cJSON *app, bool install)
 {
-    if (!studio_package_valid(studio_app)) return false;
-    const bool remove_bookmark = !strcmp(field(installed_package(studio_slug), "kind"), "reader") &&
-        (!install || strcmp(field(studio_app, "kind"), "reader"));
+    if (!board_app_package_valid(app)) return ESP_ERR_INVALID_ARG;
+    const char *slug = field(app, "slug");
+    const bool remove_bookmark = !strcmp(field(installed_package(slug), "kind"), "reader") &&
+        (!install || strcmp(field(app, "kind"), "reader"));
     cJSON *next = cJSON_CreateArray();
-    if (!next) return false;
+    if (!next) return ESP_ERR_NO_MEM;
     const cJSON *item;
     cJSON_ArrayForEach(item, studio_installed) {
-        if (strcmp(field(item, "slug"), studio_slug)) {
+        if (strcmp(field(item, "slug"), slug)) {
             cJSON *copy = cJSON_Duplicate(item, true);
             if (!copy || !cJSON_AddItemToArray(next, copy)) {
                 cJSON_Delete(copy);
                 cJSON_Delete(next);
-                return false;
+                return ESP_ERR_NO_MEM;
             }
         }
     }
     if (install && cJSON_GetArraySize(next) >= 6) {
         cJSON_Delete(next);
-        return false;
+        return ESP_ERR_NVS_NOT_ENOUGH_SPACE;
     }
     if (install) {
-        cJSON *copy = cJSON_Duplicate(studio_app, true);
+        cJSON *copy = cJSON_Duplicate(app, true);
         if (!copy || !cJSON_AddItemToArray(next, copy)) {
             cJSON_Delete(copy);
             cJSON_Delete(next);
-            return false;
+            return ESP_ERR_NO_MEM;
         }
     }
     char *bytes = cJSON_PrintUnformatted(next);
     nvs_handle_t nvs;
-    esp_err_t err = bytes && strlen(bytes) <= 10000 ? nvs_open("mageai_ui", NVS_READWRITE, &nvs) : ESP_ERR_NO_MEM;
+    const size_t length = bytes ? strlen(bytes) : 0;
+    esp_err_t err = !bytes ? ESP_ERR_NO_MEM : length > 10000 ? ESP_ERR_NVS_NOT_ENOUGH_SPACE :
+        nvs_open("mageai_ui", NVS_READWRITE, &nvs);
     if (err == ESP_OK) {
-        err = nvs_set_blob(nvs, "studio_apps", bytes, strlen(bytes));
+        err = nvs_set_blob(nvs, "studio_apps", bytes, length);
         if (err == ESP_OK && remove_bookmark) {
             char key[16];
-            reader_key(studio_slug, key);
+            reader_key(slug, key);
             nvs_erase_key(nvs, key);
         }
         if (err == ESP_OK) err = nvs_commit(nvs);
@@ -1345,23 +1341,110 @@ static bool save_studio_app(bool install)
     free(bytes);
     if (err != ESP_OK) {
         cJSON_Delete(next);
-        return false;
+        return err;
     }
     cJSON_Delete(studio_installed);
     studio_installed = next;
     studio_timer_end_us = 0;
     studio_game_started = false;
-    return true;
+    return ESP_OK;
 }
 
 static void change_studio_install(lv_event_t *event)
 {
     const bool install = lv_event_get_user_data(event) != NULL;
-    if (!save_studio_app(install)) {
+    if (save_studio_app(studio_app, install) != ESP_OK) {
         show_toast("保存失败", NULL, WARN_SOFT);
         return;
     }
     show_shell(install ? SHELL_STUDIO_APP : SHELL_STORE);
+}
+
+static void open_app_import(lv_event_t *event)
+{
+    (void)event;
+    unsigned session = esp_random();
+    if (!session) session = 1;
+    app_import_link_ready = false;
+    app_import_url[0] = '\0';
+    app_import_deadline = esp_timer_get_time() + APP_IMPORT_TIMEOUT_US;
+    atomic_store(&app_import_session, session);
+    show_shell(SHELL_APP_IMPORT);
+}
+
+unsigned board_screen_app_import_session(void)
+{
+    return atomic_load(&app_import_session);
+}
+
+void board_screen_app_import_link(unsigned session, const char *url)
+{
+    if (!lvgl_port_lock(0)) return;
+    if (board_screen_app_import_session() == session && !app_import_package) {
+        app_import_link_ready = true;
+        strlcpy(app_import_url, url ? url : "", sizeof(app_import_url));
+        show_shell(SHELL_APP_IMPORT);
+    }
+    lvgl_port_unlock();
+}
+
+bool board_screen_app_import_preview(unsigned session, cJSON *app)
+{
+    if (!lvgl_port_lock(0)) return false;
+    const bool accepted = board_screen_app_import_session() == session && !app_import_package &&
+        esp_timer_get_time() < app_import_deadline;
+    if (accepted) {
+        app_import_package = app;
+        app_import_deadline = esp_timer_get_time() + APP_IMPORT_TIMEOUT_US;
+        if (screen_powered) set_screen_awake(true);
+        show_shell(SHELL_APP_IMPORT);
+    }
+    lvgl_port_unlock();
+    return accepted;
+}
+
+static void confirm_app_import(lv_event_t *event)
+{
+    (void)event;
+    if (!app_import_package) return;
+    const esp_err_t err = save_studio_app(app_import_package, true);
+    if (err != ESP_OK) {
+        show_toast(err == ESP_ERR_NVS_NOT_ENOUGH_SPACE ? "应用存储空间不足" : "保存失败", NULL, WARN_SOFT);
+        return;
+    }
+    installed_tab = true;
+    show_shell(SHELL_STORE);
+    show_toast("应用已安装", NULL, GOOD_SOFT);
+}
+
+static void render_app_import(lv_obj_t *content)
+{
+    if (app_import_package) {
+        const cJSON *previous = installed_package(field(app_import_package, "slug"));
+        const cJSON *current = cJSON_GetObjectItemCaseSensitive(previous, "version");
+        char version[32];
+        const int next = cJSON_GetObjectItemCaseSensitive(app_import_package, "version")->valueint;
+        if (cJSON_IsNumber(current)) snprintf(version, sizeof(version), "%d → %d", current->valueint, next);
+        else snprintf(version, sizeof(version), "%d", next);
+        label_width(label(content, studio_text(app_import_package, "title"), &font_title, INK), LV_LABEL_LONG_WRAP);
+        detail(content, tr("版本"), version);
+        lv_obj_t *action = shell_button(content, tr(previous ? "更新" : "安装"), ACCENT);
+        lv_obj_add_event_cb(action, confirm_app_import, LV_EVENT_CLICKED, NULL);
+        return;
+    }
+    if (!app_import_url[0]) {
+        label_width(label(content, tr(app_import_link_ready ? "连接 Wi-Fi 后重试，或通过 USB 导入。" :
+            "正在准备导入"), &font_body, DIM), LV_LABEL_LONG_WRAP);
+        return;
+    }
+    lv_obj_set_flex_align(content, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_t *prompt = label(content, tr("扫码，或在同一 Wi-Fi 打开地址"), &font_body, DIM);
+    label_width(prompt, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(prompt, LV_TEXT_ALIGN_CENTER, 0);
+    draw_qr(content, app_import_url, 152, 16);
+    lv_obj_t *address = label(content, app_import_url, &font_small, INK);
+    label_width(address, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(address, LV_TEXT_ALIGN_CENTER, 0);
 }
 
 static void toggle_studio_timer(lv_event_t *event)
@@ -1369,7 +1452,7 @@ static void toggle_studio_timer(lv_event_t *event)
     (void)event;
     const cJSON *saved = installed_package(studio_slug);
     const cJSON *seconds = cJSON_GetObjectItemCaseSensitive(saved, "seconds");
-    if (!studio_package_valid(saved) || !cJSON_IsNumber(seconds)) return;
+    if (!board_app_package_valid(saved) || !cJSON_IsNumber(seconds)) return;
     studio_timer_end_us = studio_timer_end_us ? 0 : esp_timer_get_time() + seconds->valueint * 1000000LL;
     show_shell(SHELL_STUDIO_RUN);
 }
@@ -1393,7 +1476,7 @@ static void reader_turn(lv_event_t *event)
     const cJSON *app = installed_package(studio_slug);
     const cJSON *pages = cJSON_GetObjectItemCaseSensitive(app, "pages");
     const unsigned count = (unsigned)cJSON_GetArraySize(pages);
-    if (!studio_package_valid(app) || !count) return;
+    if (!board_app_package_valid(app) || !count) return;
     const int step = lv_event_get_user_data(event) ? 1 : -1;
     const int next = (int)reader_page(app, count) + step;
     if (next < 0 || (unsigned)next >= count) return;
@@ -1884,7 +1967,7 @@ void board_screen_studio_result(const studio_result_t *result)
         if (shell_page == SHELL_STORE && !installed_tab) show_shell(SHELL_STORE);
     } else if (result->kind == STUDIO_APP && !strcmp(result->slug, studio_slug) && !installed_tab) {
         cJSON_Delete(studio_app);
-        studio_app = studio_package_valid(result->data) ? cJSON_Duplicate(result->data, true) : NULL;
+        studio_app = board_app_package_valid(result->data) ? cJSON_Duplicate(result->data, true) : NULL;
         studio_app_state = studio_app ? FETCH_READY : FETCH_ERROR;
         if (shell_page == SHELL_STUDIO_APP) show_shell(SHELL_STUDIO_APP);
     }
@@ -2035,6 +2118,12 @@ static void show_shell(shell_page_t page)
 {
     const bool entering_agent = shell_page != SHELL_AGENT && page == SHELL_AGENT;
     if (page == SHELL_TIMER && !timer_installed) page = SHELL_HOME;
+    if (shell_page == SHELL_APP_IMPORT && page != SHELL_APP_IMPORT) {
+        atomic_store(&app_import_session, 0);
+        cJSON_Delete(app_import_package);
+        app_import_package = NULL;
+        screen_activity_us = esp_timer_get_time();
+    }
     shell_page = page;
 #if CONFIG_MAGEAI_YIXING_Y2
     atomic_store(&agent_page_visible, page == SHELL_AGENT);
@@ -2085,7 +2174,8 @@ static void show_shell(shell_page_t page)
         [SHELL_TIME_ZONE] = {"时区", SHELL_SETTINGS},
         [SHELL_SCREEN_IDLE] = {"自动息屏", SHELL_SETTINGS},
         [SHELL_ABOUT] = {"关于与更新", SHELL_SETTINGS},
-        [SHELL_STORE] = {"应用中心", SHELL_HOME},
+        [SHELL_STORE] = {"我的应用", SHELL_HOME},
+        [SHELL_APP_IMPORT] = {"导入应用", SHELL_STORE},
         [SHELL_APP] = {"应用详情", SHELL_STORE},
         [SHELL_REMOVE] = {"卸载应用", SHELL_APP},
         [SHELL_TIMER] = {"专注计时", SHELL_HOME},
@@ -2237,6 +2327,8 @@ static void show_shell(shell_page_t page)
 #endif
             break;
         case SHELL_STORE: {
+            action = menu_item(content, tr("导入应用"), LV_SYMBOL_RIGHT, DIM);
+            lv_obj_add_event_cb(action, open_app_import, LV_EVENT_CLICKED, NULL);
             lv_obj_t *tabs = row(content);
             lv_obj_set_style_pad_column(tabs, 7, 0);
             lv_obj_t *browse = shell_button(tabs, tr("浏览"), installed_tab ? PANEL : ACCENT);
@@ -2270,6 +2362,9 @@ static void show_shell(shell_page_t page)
             }
             break;
         }
+        case SHELL_APP_IMPORT:
+            render_app_import(content);
+            break;
         case SHELL_APP: {
             lv_obj_t *product = inline_row(content, 10);
             app_tile(product, ICON_TIMER, 51);
@@ -2374,7 +2469,7 @@ static void show_shell(shell_page_t page)
         }
         case SHELL_STUDIO_RUN: {
             const cJSON *saved = installed_package(studio_slug);
-            if (!studio_package_valid(saved)) break;
+            if (!board_app_package_valid(saved)) break;
             if (!strcmp(kind, "reader")) {
                 render_reader(content, saved);
                 break;
@@ -3651,15 +3746,9 @@ void board_screen_wifi_setup(const char *ssid, const char *password)
     lv_label_set_text(prompt, tr("手机扫码连接配网热点"));
     label_width(prompt, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_align(prompt, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_t *qr = lv_qrcode_create(wifi_setup_panel);
-    lv_qrcode_set_size(qr, 176);
-    lv_qrcode_set_dark_color(qr, lv_color_black());
-    lv_qrcode_set_light_color(qr, lv_color_white());
-    lv_obj_set_style_border_width(qr, 8, 0);
-    lv_obj_set_style_border_color(qr, lv_color_white(), 0);
     char payload[84];
     snprintf(payload, sizeof(payload), "WIFI:T:WPA;S:%s;P:%s;;", ssid, password);
-    if (lv_qrcode_update(qr, payload, strlen(payload)) != LV_RESULT_OK) lv_obj_delete(qr);
+    draw_qr(wifi_setup_panel, payload, 176, 8);
 
     lv_obj_t *fallback = lv_label_create(wifi_setup_panel);
     lv_obj_set_style_text_font(fallback, &font_body, 0);

@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="mageai-import-session" content="__MAGEAI_IMPORT_SESSION__">
+<title>MageAI · Import app</title>
+<style>
+    body { margin: 0; background: #101313; color: #ecf5f0; font: 16px system-ui, sans-serif; }
+    main { max-width: 27rem; margin: 12vh auto 0; padding: 0 1.25rem 2rem; }
+    h1 { margin: 0 0 1.5rem; font-size: 1.65rem; }
+    label, button, input { display: block; box-sizing: border-box; }
+    input, button { font: inherit; width: 100%; min-height: 44px; border-radius: .5rem; }
+    input { margin: .5rem 0 1rem; padding: .55rem; background: #1f2523; color: inherit; }
+    button { border: 0; background: #9ce8ca; color: #10251d; font-weight: 650; }
+    button:disabled { opacity: .55; }
+    :focus-visible { outline: 2px solid #9ce8ca; outline-offset: 3px; }
+    #status { min-height: 1.5em; }
+</style>
+<main>
+    <h1 id="heading">Import app</h1>
+    <form id="upload">
+        <label id="file-label" for="package">JSON app package</label>
+        <input id="package" type="file" accept=".json,application/json" required>
+        <button id="send" type="submit">Send to device</button>
+    </form>
+    <p id="status" role="status"></p>
+</main>
+<script>
+    const messages = {
+        en: {
+            title: 'Import app', file: 'JSON app package', send: 'Send to device',
+            sending: 'Sending…', confirm: 'Confirm the installation on your device.',
+            invalid: 'This app package is invalid or incompatible with this device.',
+            large: 'This app package is too large.', busy: 'Check the import screen on your device.',
+            expired: 'Open Import on your device and refresh this page.',
+            failed: 'Could not send the app. Open Import on your device and try again.'
+        },
+        zh: {
+            title: '导入应用', file: 'JSON 应用包', send: '发送到设备',
+            sending: '正在发送…', confirm: '请在设备上确认安装。',
+            invalid: '应用包无效或与此设备不兼容。', large: '应用包过大。',
+            busy: '请查看设备上的导入页面。', expired: '请在设备上打开导入，再刷新此页。',
+            failed: '发送失败。请在设备上重新打开导入后再试。'
+        },
+        ja: {
+            title: 'アプリのインポート', file: 'JSON アプリパッケージ', send: 'デバイスに送信',
+            sending: '送信中…', confirm: 'デバイスでインストールを確認してください。',
+            invalid: 'パッケージが無効か、デバイスに対応していません。', large: 'パッケージが大きすぎます。',
+            busy: 'デバイスのインポート画面を確認してください。', expired: 'デバイスでインポートを開き、このページを更新してください。',
+            failed: '送信できませんでした。デバイスでインポートを開き直してください。'
+        }
+    };
+    const language = navigator.language.split('-')[0];
+    const copy = messages[language] || messages.en;
+    const form = document.getElementById('upload');
+    const file = document.getElementById('package');
+    const send = document.getElementById('send');
+    const status = document.getElementById('status');
+    const session = document.querySelector('meta[name="mageai-import-session"]').content;
+    document.documentElement.lang = messages[language] ? language : 'en';
+    document.title = `MageAI · ${copy.title}`;
+    document.getElementById('heading').textContent = copy.title;
+    document.getElementById('file-label').textContent = copy.file;
+    send.textContent = copy.send;
+
+    form.addEventListener('submit', async event => {
+        event.preventDefault();
+        send.disabled = true;
+        status.textContent = copy.sending;
+        try {
+            const response = await fetch(location.pathname, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'X-MageAI-Import': session },
+                body: file.files[0]
+            });
+            if (response.status === 202) {
+                form.hidden = true;
+                status.textContent = copy.confirm;
+                return;
+            }
+            const errors = { 400: copy.invalid, 403: copy.expired, 409: copy.busy, 413: copy.large };
+            status.textContent = errors[response.status] || copy.failed;
+        } catch {
+            status.textContent = copy.failed;
+        }
+        send.disabled = false;
+    });
+</script>
+</html>

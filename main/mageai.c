@@ -23,6 +23,7 @@
 #include "es3c40p.h"
 #include "es3c40p_wifi.h"
 #include "es3c40p_relay.h"
+#include "mageai_app_import.h"
 #include "mageai_pairing.h"
 #if CONFIG_MAGEAI_OTA_UPDATES
 #include "mageai_ota.h"
@@ -586,6 +587,11 @@ static void command(const char *line)
 {
 #if CONFIG_MAGEAI_DISPLAY_BOARD
     if (!strncmp(line, "ui-", 3) && board_screen_command(line)) return;
+    const char *import_status = board_app_import_serial(line);
+    if (import_status) {
+        status(import_status, NULL);
+        return;
+    }
     if (!strncmp(line, "studio-catalog ", 15)) {
         unsigned before = 0;
         if (sscanf(line + 15, "%u", &before) != 1 || !board_studio_catalog(before)) status("studio-unavailable", NULL);
@@ -1604,6 +1610,7 @@ void app_main(void)
 #if CONFIG_MAGEAI_DISPLAY_BOARD
         poll_wifi();
         poll_studio();
+        board_app_import_poll();
 #if CONFIG_MAGEAI_OTA_UPDATES
         const mageai_ota_status_t ota = mageai_ota_status();
         if (ota.revision != last_ota_revision) {
