@@ -2779,7 +2779,8 @@ esp_err_t board_screen_start(i2c_master_bus_handle_t i2c, board_command_fn comma
     const esp_lcd_touch_config_t touch_config = {
 #if CONFIG_MAGEAI_YIXING_Y2
         .x_max = SCREEN_W, .y_max = SCREEN_H, .rst_gpio_num = GPIO_NUM_NC,
-        .int_gpio_num = GPIO_NUM_13, .levels = {.reset = 0, .interrupt = 0},
+        // Poll the FT6336 so a release is sampled even without another INT edge.
+        .int_gpio_num = GPIO_NUM_NC, .levels = {.reset = 0, .interrupt = 0},
 #else
         .x_max = SCREEN_W, .y_max = SCREEN_H, .rst_gpio_num = 18,
         .int_gpio_num = GPIO_NUM_NC, .levels = {.reset = 0, .interrupt = 0},
