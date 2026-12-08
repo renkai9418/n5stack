@@ -80,7 +80,7 @@ def main():
             "请保持手机热点开启，在这里输入热点名称和密码。iPhone 请开启「最大兼容性」。"
             if args.hotspot else "用与 Mac 相同的 2.4 GHz Wi-Fi。USB 只用于这次写入。"
         )
-        return f"""<h1>MageAI 配网</h1><p>{guidance}</p>
+        return f"""<h1>声递配网</h1><p>{guidance}</p>
         {note}<form method="post" autocomplete="off">
         <label>Wi-Fi 名称（SSID）<input name="ssid" required maxlength="32" value="{html.escape(args.ssid, quote=True)}"></label>
         <label>Wi-Fi 密码<input name="password" type="password" maxlength="63"></label>
@@ -95,7 +95,7 @@ def main():
 
         def page(self, content, code=200):
             document = f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
-            <meta name="viewport" content="width=device-width,initial-scale=1"><title>MageAI 配网</title>
+            <meta name="viewport" content="width=device-width,initial-scale=1"><title>声递配网</title>
             <style>body{{max-width:32rem;margin:4rem auto;padding:1rem;font:17px system-ui;color:#182334}}
             label{{display:block;margin:1rem 0}}input{{display:block;font:inherit;width:100%;padding:.45rem;box-sizing:border-box}}
             button{{font:inherit;padding:.55rem .9rem}}</style><main>{content}</main></html>"""

@@ -4,7 +4,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
 <meta name="mageai-import-session" content="__MAGEAI_IMPORT_SESSION__">
-<title>MageAI · Import app</title>
+<title>Relay · Import app</title>
 <style>
     body { margin: 0; background: #101313; color: #ecf5f0; font: 16px system-ui, sans-serif; }
     main { max-width: 27rem; margin: 12vh auto 0; padding: 0 1.25rem 2rem; }
@@ -59,7 +59,7 @@
     const status = document.getElementById('status');
     const session = document.querySelector('meta[name="mageai-import-session"]').content;
     document.documentElement.lang = messages[language] ? language : 'en';
-    document.title = `MageAI · ${copy.title}`;
+    document.title = `${language === 'zh' ? '声递' : 'Relay'} · ${copy.title}`;
     document.getElementById('heading').textContent = copy.title;
     document.getElementById('file-label').textContent = copy.file;
     send.textContent = copy.send;
