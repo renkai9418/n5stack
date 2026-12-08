@@ -208,7 +208,13 @@ static void info(void)
     cJSON_AddNumberToObject(frame, "otaState", ota.state);
     cJSON_AddNumberToObject(frame, "otaPercent", ota.percent);
 #endif
+#if CONFIG_MAGEAI_YIXING_Y2
+    bool held;
+    const int battery_percent = board_y2_display_percent(&held);
+    if (held) cJSON_AddBoolToObject(frame, "batteryPercentHeld", true);
+#else
     const int battery_percent = board_battery_percent();
+#endif
     const int battery_mv = board_battery_millivolts();
     if (battery_percent >= 0) cJSON_AddNumberToObject(frame, "batteryPercent", battery_percent);
     if (battery_mv >= 0) cJSON_AddNumberToObject(frame, "batteryMillivolts", battery_mv);

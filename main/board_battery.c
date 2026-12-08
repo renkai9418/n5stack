@@ -5,6 +5,8 @@
 #include "esp_log.h"
 #if CONFIG_MAGEAI_YIXING_Y2
 #include "esp_timer.h"
+#include "nvs.h"
+#include "yixing_y2_battery_estimate.h"
 #endif
 
 #if CONFIG_MAGEAI_YIXING_Y2
@@ -12,6 +14,8 @@
 #define BATTERY_CHANNEL ADC_CHANNEL_6  // GPIO17
 #define BATTERY_OFFSET_MV 7
 #define BATTERY_FULL_MV 4160
+// Upper bound for accepting a voltage-based estimate on this Y2 profile.
+#define BATTERY_ESTIMATE_MAX_MV 4200
 #else
 #define BATTERY_UNIT ADC_UNIT_1
 #define BATTERY_CHANNEL ADC_CHANNEL_8  // GPIO9
@@ -23,13 +27,45 @@ static adc_oneshot_unit_handle_t adc;
 static adc_cali_handle_t calibration;
 static atomic_int battery_mv = -1;
 #if CONFIG_MAGEAI_YIXING_Y2
-#define DISCHARGE_SETTLE_US 30000000LL
 static atomic_int battery_estimate = -1;
-static int previous_charge_state = -1;
-static int64_t discharge_settle_until;
-static int discharge_readings[3];
-static unsigned discharge_reading_count;
-static unsigned next_discharge_reading;
+// Single snapshot so serial readers see the same value and held flag as the UI.
+#define BATTERY_PERCENT_HELD (1 << 8)
+static int last_known_percent = -1;
+static nvs_handle_t battery_nvs;
+static int persisted_percent = -1;
+
+static void open_battery_history(void)
+{
+    if (battery_nvs) return;
+    // Wi-Fi initializes NVS after the screen task starts.
+    if (nvs_open("y2_battery", NVS_READWRITE, &battery_nvs) == ESP_OK) {
+        uint8_t stored;
+        if (nvs_get_u8(battery_nvs, "percent", &stored) == ESP_OK && stored <= 100) {
+            persisted_percent = stored;
+            if (last_known_percent < 0) last_known_percent = stored;
+        }
+    }
+}
+
+int board_y2_display_percent(bool *held)
+{
+    const int snapshot = atomic_load(&battery_estimate);
+    *held = snapshot >= 0 && (snapshot & BATTERY_PERCENT_HELD);
+    return snapshot < 0 ? -1 : snapshot & ~BATTERY_PERCENT_HELD;
+}
+
+static void remember_percent(int percent, int64_t now)
+{
+    static int64_t retry_after;
+    if (percent < 0) return;
+    last_known_percent = percent;
+    if (!battery_nvs || percent == persisted_percent || now < retry_after) return;
+    if (nvs_set_u8(battery_nvs, "percent", percent) == ESP_OK && nvs_commit(battery_nvs) == ESP_OK) {
+        persisted_percent = percent;
+    } else {
+        retry_after = now + 30000000LL;
+    }
+}
 #endif
 
 void board_battery_init(void)
@@ -42,7 +78,16 @@ void board_battery_init(void)
     };
     esp_err_t error = adc_oneshot_new_unit(&unit, &adc);
     if (error == ESP_OK) error = adc_oneshot_config_channel(adc, BATTERY_CHANNEL, &channel);
-    if (error == ESP_OK) error = adc_cali_create_scheme_curve_fitting(&curve, &calibration);
+    if (error == ESP_OK) {
+        error = adc_cali_create_scheme_curve_fitting(&curve, &calibration);
+#if CONFIG_MAGEAI_YIXING_Y2
+        if (error != ESP_OK) {
+            ESP_LOGW("board-battery", "ADC calibration unavailable (%s), using linear estimate", esp_err_to_name(error));
+            calibration = NULL;
+            return;
+        }
+#endif
+    }
     if (error != ESP_OK) {
         if (adc) adc_oneshot_del_unit(adc);
         adc = NULL;
@@ -68,7 +113,11 @@ static int estimate_percent(int millivolts)
         if (millivolts <= points[i].mv) {
             const int span = points[i].mv - points[i - 1].mv;
             const int gain = (millivolts - points[i - 1].mv) * (points[i].percent - points[i - 1].percent);
+#if CONFIG_MAGEAI_YIXING_Y2
+            return points[i - 1].percent + gain / span;
+#else
             return points[i - 1].percent + (gain + span / 2) / span;
+#endif
         }
     }
     return 100;
@@ -77,43 +126,43 @@ static int estimate_percent(int millivolts)
 int board_battery_percent(void)
 {
 #if CONFIG_MAGEAI_YIXING_Y2
-    return board_battery_millivolts() < 0 ? -1 : atomic_load(&battery_estimate);
+    bool held;
+    const int percent = board_y2_display_percent(&held);
+    return held ? -1 : percent;
 #else
     return estimate_percent(board_battery_millivolts());
 #endif
 }
 
-#if CONFIG_MAGEAI_YIXING_Y2
-static void update_discharge_estimate(int millivolts)
-{
-    const int charging = board_y2_charging_state();
-    const int64_t now = esp_timer_get_time();
-    if (charging != previous_charge_state) {
-        discharge_settle_until = previous_charge_state > 0 && charging == 0 ? now + DISCHARGE_SETTLE_US : 0;
-        discharge_reading_count = next_discharge_reading = 0;
-        previous_charge_state = charging;
-        atomic_store(&battery_estimate, -1);
-    }
-    if (charging != 0 || now < discharge_settle_until || millivolts < 0) return;
-
-    discharge_readings[next_discharge_reading] = millivolts;
-    next_discharge_reading = (next_discharge_reading + 1) % 3;
-    if (discharge_reading_count < 3) discharge_reading_count++;
-    if (discharge_reading_count == 3) {
-        const int a = discharge_readings[0];
-        const int b = discharge_readings[1];
-        const int c = discharge_readings[2];
-        const int lower = a < b ? a : b;
-        const int upper = a > b ? a : b;
-        millivolts = c < lower ? lower : c > upper ? upper : c;
-    }
-    atomic_store(&battery_estimate, estimate_percent(millivolts));
-}
-#endif
-
 int board_battery_sample(void)
 {
     int millivolts = -1;
+#if CONFIG_MAGEAI_YIXING_Y2
+    open_battery_history();
+    board_y2_charging_sample();
+    int raw;
+    const bool valid = adc && adc_oneshot_read(adc, BATTERY_CHANNEL, &raw) == ESP_OK;
+    const int filtered = y2_filter_battery_adc(valid ? raw : -1);
+    if (filtered >= 0) {
+        int pin_mv;
+        if (!calibration || adc_cali_raw_to_voltage(calibration, filtered, &pin_mv) != ESP_OK) {
+            pin_mv = filtered * 3300 / 4095;
+        }
+        const int measured = 2 * pin_mv + BATTERY_OFFSET_MV;
+        if (measured >= 2500) millivolts = measured;
+    }
+    atomic_store(&battery_mv, millivolts);
+    const int charging = board_y2_charging_state();
+    const bool invalid_voltage = millivolts > BATTERY_ESTIMATE_MAX_MV || (charging == 1 && millivolts < 3400);
+    const int64_t now = esp_timer_get_time();
+    int held;
+    const int level = y2_update_battery_estimate(invalid_voltage ? -1 : estimate_percent(millivolts),
+        y2_power_state(charging, millivolts), last_known_percent, now, &held);
+    remember_percent(level, now);
+    int snapshot = level;
+    if (level < 0 && held >= 0) snapshot = held | BATTERY_PERCENT_HELD;
+    atomic_store(&battery_estimate, snapshot);
+#else
     if (adc) {
         int sum = 0;
         int count = 0;
@@ -131,8 +180,6 @@ int board_battery_sample(void)
             atomic_store(&battery_mv, millivolts);
         }
     }
-#if CONFIG_MAGEAI_YIXING_Y2
-    update_discharge_estimate(millivolts);
 #endif
     return board_battery_percent();
 }

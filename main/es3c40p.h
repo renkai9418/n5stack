@@ -19,8 +19,9 @@
 #define BOARD_Y2_BACKLIGHT_PIN GPIO_NUM_12
 
 void board_y2_charging_init(i2c_master_bus_handle_t bus);
-bool board_y2_charging_sample(void);
+void board_y2_charging_sample(void);
 int board_y2_charging_state(void);
+int board_y2_display_percent(bool *held);
 #else
 #define BOARD_NAME "ES3C40P"
 #define BOARD_SCREEN_WIDTH 320

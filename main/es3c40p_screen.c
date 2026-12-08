@@ -701,12 +701,14 @@ static void update_battery_icon(void)
         LV_SYMBOL_BATTERY_EMPTY, LV_SYMBOL_BATTERY_1, LV_SYMBOL_BATTERY_2,
         LV_SYMBOL_BATTERY_3, LV_SYMBOL_BATTERY_FULL,
     };
-    const int percent = board_battery_percent();
 #if CONFIG_MAGEAI_YIXING_Y2
+    bool held;
+    const int percent = board_y2_display_percent(&held);
     const bool charging = board_y2_charging_state() > 0;
     lv_obj_set_flag(charge_icon, LV_OBJ_FLAG_HIDDEN, !charging);
 #else
     const bool charging = false;
+    const int percent = board_battery_percent();
 #endif
     const int level = percent >= 0 && !charging ? (percent + 12) / 25 : 0;
     if (strcmp(lv_label_get_text(battery_icon), icons[level])) lv_label_set_text(battery_icon, icons[level]);
@@ -715,12 +717,17 @@ static void update_battery_icon(void)
 static void update_battery(lv_timer_t *timer)
 {
     (void)timer;
-    const int percent = board_battery_sample();
     char text[16] = "--%";
-    if (percent >= 0) snprintf(text, sizeof(text), "%d%%", percent);
 #if CONFIG_MAGEAI_YIXING_Y2
-    const char *label_text = percent == 0 ? tr("电量低") : text;
+    board_battery_sample();
+    bool held;
+    const int percent = board_y2_display_percent(&held);
+    if (percent >= 0) snprintf(text, sizeof(text), "%d%%%s", percent, held ? "*" : "");
+    const bool charging = board_y2_charging_state() > 0;
+    const char *label_text = percent == 0 && !charging && !held ? tr("电量低") : text;
 #else
+    const int percent = board_battery_sample();
+    if (percent >= 0) snprintf(text, sizeof(text), "%d%%", percent);
     const char *label_text = text;
 #endif
     if (strcmp(lv_label_get_text(battery_label), label_text)) lv_label_set_text(battery_label, label_text);
@@ -740,9 +747,6 @@ static void update_clock(lv_timer_t *timer)
 {
     (void)timer;
     update_clock_label();
-#if CONFIG_MAGEAI_YIXING_Y2
-    if (board_y2_charging_sample()) update_battery(NULL);
-#endif
     const int64_t remaining_us = timer_end_us - esp_timer_get_time();
     if (studio_timer_end_us) {
         const int64_t remaining = studio_timer_end_us - esp_timer_get_time();
@@ -2517,11 +2521,14 @@ static void create_ui(void)
     charge_icon = label(battery_icon, LV_SYMBOL_CHARGE, &lv_font_montserrat_14, WARN);
     lv_obj_add_flag(charge_icon, LV_OBJ_FLAG_FLOATING | LV_OBJ_FLAG_HIDDEN);
     lv_obj_center(charge_icon);
-    board_y2_charging_sample();
 #endif
     battery_label = label(battery, "--%", &font_small, DIM);
     update_battery(NULL);
+#if CONFIG_MAGEAI_YIXING_Y2
+    lv_timer_create(update_battery, 1000, NULL);
+#else
     lv_timer_create(update_battery, 15000, NULL);
+#endif
     clock_label = label(header_left, "--:--", &font_small, DIM);
     lv_obj_t *header_right = inline_row(header, 6);
     connection_icon = label(header_right, LV_SYMBOL_WIFI, &lv_font_montserrat_14, DIM);

@@ -13,7 +13,7 @@ if(CONFIG_MAGEAI_ES3C40P)
 endif()
 
 if(CONFIG_MAGEAI_YIXING_Y2)
-    list(APPEND sources "yixing_y2_battery.c")
+    list(APPEND sources "yixing_y2_battery.c" "yixing_y2_battery_estimate.c")
 endif()
 
 if(CONFIG_MAGEAI_OTA_UPDATES)

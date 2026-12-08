@@ -27,16 +27,20 @@ void board_y2_charging_init(i2c_master_bus_handle_t bus)
     }
 }
 
-bool board_y2_charging_sample(void)
+void board_y2_charging_sample(void)
 {
-    if (!charge_expander) return false;
+    static int previous_input = -1;
+    if (!charge_expander) return;
     const uint8_t input_register = 0x00;
     uint8_t inputs;
     if (i2c_master_transmit_receive(charge_expander, &input_register, 1, &inputs, 1, 20) == ESP_OK) {
         const int charging = ((inputs ^ input_polarity) & CHARGE_INPUT_MASK) == 0;
-        return atomic_exchange(&charging_state, charging) != charging;
+        if (charging == previous_input) atomic_store(&charging_state, charging);
+        previous_input = charging;
+    } else {
+        previous_input = -1;
+        atomic_store(&charging_state, -1);
     }
-    return false;
 }
 
 int board_y2_charging_state(void)
