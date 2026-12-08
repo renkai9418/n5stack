@@ -44,6 +44,7 @@ LV_FONT_DECLARE(mageai_chat_mono);
 #define SCREEN_W BOARD_SCREEN_WIDTH
 #define SCREEN_H BOARD_SCREEN_HEIGHT
 #define BUFFER_ROWS 64
+#define PAGE_INSET 12
 #if CONFIG_MAGEAI_YIXING_Y2
 #define BACKLIGHT_PIN BOARD_Y2_BACKLIGHT_PIN
 #define DEFAULT_SCREEN_IDLE_SECONDS 30
@@ -994,15 +995,28 @@ static void render_launcher(void)
     }
 }
 
+static lv_obj_t *header_back_button(lv_obj_t *bar)
+{
+    lv_obj_t *back = control(bar, PAPER, false);
+    lv_obj_set_style_pad_all(back, 0, 0);
+#if CONFIG_MAGEAI_YIXING_Y2
+    // Include the left gutter in the tap target while keeping the icon and title in place.
+    lv_obj_set_style_margin_left(bar, -PAGE_INSET, 0);
+    lv_obj_set_width(bar, SCREEN_W - PAGE_INSET);
+    lv_obj_set_width(back, 44 + PAGE_INSET);
+    lv_obj_set_style_pad_left(back, PAGE_INSET, 0);
+#endif
+    lv_obj_set_style_bg_opa(back, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_bg_opa(back, LV_OPA_COVER, LV_STATE_PRESSED);
+    return back;
+}
+
 static void shell_header(const char *title, shell_page_t parent)
 {
     lv_obj_t *bar = inline_row(shell, 5);
     lv_obj_set_size(bar, lv_pct(100), 44);
     outline(bar, LV_BORDER_SIDE_BOTTOM);
-    lv_obj_t *back = control(bar, PAPER, false);
-    lv_obj_set_style_pad_all(back, 0, 0);
-    lv_obj_set_style_bg_opa(back, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_bg_opa(back, LV_OPA_COVER, LV_STATE_PRESSED);
+    lv_obj_t *back = header_back_button(bar);
     label(back, parent == SHELL_HOME ? LV_SYMBOL_HOME : LV_SYMBOL_LEFT, &lv_font_montserrat_14, INK);
     nav_action(back, parent);
     lv_obj_t *heading = label(bar, title, &font_title, INK);
@@ -2059,7 +2073,7 @@ static void show_shell(shell_page_t page)
         return;
     }
 
-    lv_obj_set_style_pad_hor(shell, 12, 0);
+    lv_obj_set_style_pad_hor(shell, PAGE_INSET, 0);
     static const struct { const char *title; shell_page_t parent; } pages[] = {
         [SHELL_USAGE] = {"Agent 用量", SHELL_AGENT},
         [SHELL_SETTINGS] = {"设置", SHELL_HOME},
@@ -2537,17 +2551,14 @@ static void create_ui(void)
     body = column(screen, 4);
     fill(body, PAPER, 0);
     lv_obj_set_flex_grow(body, 1);
-    lv_obj_set_style_pad_hor(body, 12, 0);
+    lv_obj_set_style_pad_hor(body, PAGE_INSET, 0);
     lv_obj_set_style_pad_bottom(body, 8, 0);
 
     lv_obj_t *nav = inline_row(body, 5);
     lv_obj_set_width(nav, lv_pct(100));
     lv_obj_set_height(nav, 44);
     outline(nav, LV_BORDER_SIDE_BOTTOM);
-    lv_obj_t *home = control(nav, PAPER, false);
-    lv_obj_set_style_pad_all(home, 0, 0);
-    lv_obj_set_style_bg_opa(home, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_bg_opa(home, LV_OPA_COVER, LV_STATE_PRESSED);
+    lv_obj_t *home = header_back_button(nav);
     agent_back_icon = label(home, LV_SYMBOL_HOME, &lv_font_montserrat_14, INK);
     lv_obj_add_event_cb(home, on_agent_back, LV_EVENT_CLICKED, NULL);
     chat_title = label(nav, "Agent Link", &font_title, INK);
