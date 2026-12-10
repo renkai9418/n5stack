@@ -29,20 +29,27 @@ static const char *field(const cJSON *object, const char *name)
 
 static cJSON *post(const char *url, const char *authorization, const char *payload, int *status)
 {
-    char body[2048];
     size_t length = 0;
+    const size_t capacity = 2048;
+    *status = 0;
+    char *body = heap_caps_malloc(capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!body) return NULL;
     esp_http_client_config_t config = {
         .url = url, .method = HTTP_METHOD_POST, .timeout_ms = 5000,
         .crt_bundle_attach = esp_crt_bundle_attach, .disable_auto_redirect = true,
     };
-    *status = 0;
     esp_http_client_handle_t client = esp_http_client_init(&config);
-    if (!client) return NULL;
+    if (!client) {
+        free(body);
+        return NULL;
+    }
     esp_http_client_set_header(client, "Authorization", authorization);
     esp_http_client_set_header(client, "Content-Type", "application/json");
-    esp_err_t err = board_http_exchange(client, payload, strlen(payload), body, sizeof(body), &length, status);
+    esp_err_t err = board_http_exchange(client, payload, strlen(payload), body, capacity, &length, status);
     esp_http_client_cleanup(client);
-    return err == ESP_OK ? cJSON_ParseWithLength(body, length + 1) : NULL;
+    cJSON *reply = err == ESP_OK ? cJSON_ParseWithLength(body, length + 1) : NULL;
+    free(body);
+    return reply;
 }
 
 static bool decode(uint8_t *out, size_t capacity, const char *value, size_t *length)
@@ -148,7 +155,7 @@ bool mageai_pairing_start(void)
     while (mageai_pairing_take(&stale)) cJSON_Delete(stale.profile);
     atomic_store(&cancelled, false);
     atomic_store(&running, true);
-    if (xTaskCreateWithCaps(pairing_task, "mageai-pairing", 8192, NULL, 4, NULL,
+    if (xTaskCreateWithCaps(pairing_task, "mageai-pairing", 12288, NULL, 4, NULL,
             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS) return true;
     atomic_store(&running, false);
     return false;
