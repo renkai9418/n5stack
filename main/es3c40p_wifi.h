@@ -6,6 +6,7 @@
 
 #include "cJSON.h"
 #include "esp_err.h"
+#include "esp_http_client.h"
 #include "es3c40p_voice.h"
 
 #define BOARD_ANSWER_MAX_BYTES 768
@@ -53,3 +54,5 @@ esp_err_t board_wifi_device_connect(const char *ssid, const char *password);
 bool board_wifi_submit(uint32_t seq, const char *action, const char *session,
     const char *text, uint8_t *pcm, size_t bytes, board_voice_stream_t *stream);
 bool board_wifi_take_result(wifi_result_t *result);
+esp_err_t board_http_exchange(esp_http_client_handle_t client, const void *body, size_t body_size,
+    char *response, size_t capacity, size_t *response_length, int *status_code);

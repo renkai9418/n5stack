@@ -21,49 +21,28 @@
 static atomic_bool running, cancelled;
 static QueueHandle_t results;
 
-typedef struct {
-    char bytes[2048];
-    size_t length;
-    bool overflow;
-} response_t;
-
 static const char *field(const cJSON *object, const char *name)
 {
     const cJSON *item = cJSON_GetObjectItemCaseSensitive(object, name);
     return cJSON_IsString(item) ? item->valuestring : "";
 }
 
-static esp_err_t receive(esp_http_client_event_t *event)
-{
-    if (event->event_id != HTTP_EVENT_ON_DATA) return ESP_OK;
-    response_t *body = event->user_data;
-    if (event->data_len < 0 || (size_t)event->data_len >= sizeof(body->bytes) - body->length) {
-        body->overflow = true;
-        return ESP_FAIL;
-    }
-    memcpy(body->bytes + body->length, event->data, event->data_len);
-    body->length += event->data_len;
-    return ESP_OK;
-}
-
 static cJSON *post(const char *url, const char *authorization, const char *payload, int *status)
 {
-    response_t body = {0};
+    char body[2048];
+    size_t length = 0;
     esp_http_client_config_t config = {
         .url = url, .method = HTTP_METHOD_POST, .timeout_ms = 5000,
         .crt_bundle_attach = esp_crt_bundle_attach, .disable_auto_redirect = true,
-        .event_handler = receive, .user_data = &body
     };
     *status = 0;
     esp_http_client_handle_t client = esp_http_client_init(&config);
     if (!client) return NULL;
     esp_http_client_set_header(client, "Authorization", authorization);
     esp_http_client_set_header(client, "Content-Type", "application/json");
-    esp_http_client_set_post_field(client, payload, strlen(payload));
-    esp_err_t err = esp_http_client_perform(client);
-    if (err == ESP_OK) *status = esp_http_client_get_status_code(client);
+    esp_err_t err = board_http_exchange(client, payload, strlen(payload), body, sizeof(body), &length, status);
     esp_http_client_cleanup(client);
-    return err == ESP_OK && !body.overflow ? cJSON_ParseWithLength(body.bytes, body.length + 1) : NULL;
+    return err == ESP_OK ? cJSON_ParseWithLength(body, length + 1) : NULL;
 }
 
 static bool decode(uint8_t *out, size_t capacity, const char *value, size_t *length)

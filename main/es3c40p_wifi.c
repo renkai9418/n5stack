@@ -51,11 +51,6 @@ typedef struct {
     board_voice_stream_t *stream;
 } wifi_job_t;
 
-typedef struct {
-    char *bytes;
-    size_t length;
-} http_body_t;
-
 static wifi_settings_t settings;
 static bool configured;
 static esp_netif_t *ap_netif;
@@ -240,16 +235,67 @@ static void link_event(void *arg, esp_event_base_t event_base, int32_t event_id,
     }
 }
 
-static esp_err_t read_http(esp_http_client_event_t *event)
+esp_err_t board_http_exchange(esp_http_client_handle_t client, const void *body, size_t body_size,
+    char *response, size_t capacity, size_t *response_length, int *status_code)
 {
-    if (event->event_id == HTTP_EVENT_ON_DATA) {
-        http_body_t *body = event->user_data;
-        if (body->length + event->data_len >= HTTP_RESPONSE_LIMIT) {
-            return ESP_ERR_INVALID_SIZE;
+    if (response_length) *response_length = 0;
+    if (status_code) *status_code = 0;
+    if (!client || !response || !capacity || (body_size && !body)) return ESP_ERR_INVALID_ARG;
+    response[0] = '\0';
+
+    esp_err_t err = esp_http_client_open(client, (int)body_size);
+    if (err != ESP_OK) return err;
+
+    size_t written = 0;
+    while (written < body_size) {
+        const int sent = esp_http_client_write(client, (const char *)body + written, (int)(body_size - written));
+        if (sent <= 0) {
+            esp_http_client_close(client);
+            return ESP_FAIL;
         }
-        memcpy(body->bytes + body->length, event->data, event->data_len);
-        body->length += event->data_len;
+        written += (size_t)sent;
     }
+
+    const int64_t content_length = esp_http_client_fetch_headers(client);
+    if (content_length < 0) {
+        esp_http_client_close(client);
+        return ESP_ERR_HTTP_FETCH_HEADER;
+    }
+    if (status_code) *status_code = esp_http_client_get_status_code(client);
+    if (content_length >= (int64_t)capacity) {
+        esp_http_client_close(client);
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    size_t total = 0;
+    for (;;) {
+        if (total == capacity - 1) {
+            char extra;
+            const int more = esp_http_client_read(client, &extra, 1);
+            if (more > 0) {
+                esp_http_client_close(client);
+                return ESP_ERR_INVALID_SIZE;
+            }
+            if (more < 0) {
+                esp_http_client_close(client);
+                return ESP_FAIL;
+            }
+            break;
+        }
+        const int chunk = esp_http_client_read(client, response + total, (int)(capacity - 1 - total));
+        if (chunk < 0) {
+            esp_http_client_close(client);
+            return ESP_FAIL;
+        }
+        if (chunk == 0) break;
+        total += (size_t)chunk;
+    }
+    if (!esp_http_client_is_complete_data_received(client)) {
+        esp_http_client_close(client);
+        return ESP_ERR_HTTP_INCOMPLETE_DATA;
+    }
+    response[total] = '\0';
+    if (response_length) *response_length = total;
     return ESP_OK;
 }
 
@@ -261,8 +307,8 @@ static cJSON *call(const char *path, const void *body, size_t size, const char *
     }
     char url[190];
     snprintf(url, sizeof(url), "https://%s:%u/v1%s", settings.address, settings.port, path);
-    http_body_t incoming = {.bytes = heap_caps_malloc(HTTP_RESPONSE_LIMIT, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)};
-    if (!incoming.bytes) {
+    char *incoming = heap_caps_malloc(HTTP_RESPONSE_LIMIT, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!incoming) {
         snprintf(result->error, sizeof(result->error), "Out of memory");
         return NULL;
     }
@@ -270,11 +316,11 @@ static cJSON *call(const char *path, const void *body, size_t size, const char *
     esp_http_client_config_t config = {
         .url = url, .timeout_ms = 25000, .cert_pem = settings.certificate,
         .common_name = "mageai-workstation", .disable_auto_redirect = true,
-        .event_handler = read_http, .user_data = &incoming, .buffer_size = 2048,
+        .buffer_size = 2048,
     };
     esp_http_client_handle_t client = esp_http_client_init(&config);
     if (!client) {
-        free(incoming.bytes);
+        free(incoming);
         snprintf(result->error, sizeof(result->error), "HTTPS unavailable");
         return NULL;
     }
@@ -284,14 +330,14 @@ static cJSON *call(const char *path, const void *body, size_t size, const char *
     if (body) {
         esp_http_client_set_method(client, HTTP_METHOD_POST);
         esp_http_client_set_header(client, "Content-Type", content_type);
-        esp_http_client_set_post_field(client, body, size);
     }
-    esp_err_t err = esp_http_client_perform(client);
-    int status = esp_http_client_get_status_code(client);
+    size_t length = 0;
+    int status = 0;
+    esp_err_t err = board_http_exchange(client, body, body ? size : 0, incoming, HTTP_RESPONSE_LIMIT,
+        &length, &status);
     esp_http_client_cleanup(client);
-    incoming.bytes[incoming.length] = '\0';
-    cJSON *response = err == ESP_OK ? cJSON_ParseWithLength(incoming.bytes, incoming.length + 1) : NULL;
-    free(incoming.bytes);
+    cJSON *response = err == ESP_OK ? cJSON_ParseWithLength(incoming, length + 1) : NULL;
+    free(incoming);
 
     if (status >= 200 && status < 300 && cJSON_IsObject(response)) {
         return response;

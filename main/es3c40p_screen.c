@@ -3851,6 +3851,7 @@ void board_screen_status(const char *status, const char *detail)
         if (detail && !strcmp(detail, WIFI_WORKSTATION_UNPAIRED)) {
             workstation_reachable = false;
             workstation_bound = false;
+            if (waiting_history) set_turn_status("尚未绑定", WARN);
             waiting_history = false;
             clear_pending_view();
         } else {

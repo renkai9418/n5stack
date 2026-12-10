@@ -174,49 +174,30 @@ void board_relay_disconnect(void)
     sodium_memzero(&channel, sizeof(channel));
 }
 
-typedef struct {
-    char data[1536];
-    size_t length;
-    bool oversized;
-} resolve_body_t;
-
-static esp_err_t read_resolve(esp_http_client_event_t *event)
-{
-    if (event->event_id == HTTP_EVENT_ON_DATA) {
-        resolve_body_t *body = event->user_data;
-        if (event->data_len < 0 || body->length + event->data_len >= sizeof(body->data)) {
-            body->oversized = true;
-            return ESP_FAIL;
-        }
-        memcpy(body->data + body->length, event->data, event->data_len);
-        body->length += event->data_len;
-    }
-    return ESP_OK;
-}
-
 static const char *resolve_cell(char *cell, size_t capacity)
 {
     const char *unavailable = "Relay could not resolve workstation";
-    char url[180], payload[160];
+    char url[180], payload[160], body[1536];
     snprintf(url, sizeof(url), "%s/v1/resolve", profile.director);
     snprintf(payload, sizeof(payload),
         "{\"v\":1,\"relayHostId\":\"%s\",\"resumeToken\":\"%s\"}", profile.host, profile.resume);
-    resolve_body_t body = {0};
     esp_http_client_config_t config = {
         .url = url, .method = HTTP_METHOD_POST, .timeout_ms = 8000,
         .crt_bundle_attach = esp_crt_bundle_attach, .disable_auto_redirect = true,
-        .event_handler = read_resolve, .user_data = &body
     };
     esp_http_client_handle_t client = esp_http_client_init(&config);
-    if (!client) return unavailable;
+    if (!client) {
+        sodium_memzero(payload, sizeof(payload));
+        return unavailable;
+    }
     esp_http_client_set_header(client, "Content-Type", "application/json");
-    esp_http_client_set_post_field(client, payload, strlen(payload));
-    esp_err_t err = esp_http_client_perform(client);
-    int status = esp_http_client_get_status_code(client);
+    size_t length = 0;
+    int status = 0;
+    esp_err_t err = board_http_exchange(client, payload, strlen(payload), body, sizeof(body), &length, &status);
     esp_http_client_cleanup(client);
     sodium_memzero(payload, sizeof(payload));
-    if (err != ESP_OK || body.oversized) return unavailable;
-    cJSON *reply = cJSON_ParseWithLength(body.data, body.length + 1);
+    if (err != ESP_OK) return unavailable;
+    cJSON *reply = cJSON_ParseWithLength(body, length + 1);
     const char *value = field(reply, "cellUrl");
     const bool unpaired = status == 401 && exact(reply, "error", "invalid_credential");
     const bool ok = status == 200 && number_is(reply, "v", 1) && valid_origin(value) && strlen(value) < capacity;
