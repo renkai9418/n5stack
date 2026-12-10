@@ -1,4 +1,5 @@
 #include "es3c40p_portal.h"
+#include "es3c40p_strings.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -64,7 +65,11 @@ static void escaped(httpd_req_t *req, const char *text)
 {
     char safe[200];
     size_t offset = 0;
-    for (; *text && offset < sizeof(safe) - 6; ++text) {
+    for (; *text; ++text) {
+        if (offset >= sizeof(safe) - 6) {
+            httpd_resp_send_chunk(req, safe, offset);
+            offset = 0;
+        }
         const char *entity = *text == '&' ? "&amp;" : *text == '<' ? "&lt;" :
             *text == '>' ? "&gt;" : *text == '"' ? "&quot;" : NULL;
         if (entity) {
@@ -75,7 +80,13 @@ static void escaped(httpd_req_t *req, const char *text)
             safe[offset++] = *text;
         }
     }
-    httpd_resp_send_chunk(req, safe, offset);
+    if (offset) httpd_resp_send_chunk(req, safe, offset);
+}
+
+static const char *html_lang(void)
+{
+    const board_ui_language_t current = board_ui_language();
+    return current == BOARD_UI_ZH ? "zh-CN" : current == BOARD_UI_JA ? "ja" : "en";
 }
 
 static esp_err_t page(httpd_req_t *req)
@@ -96,22 +107,35 @@ static esp_err_t page(httpd_req_t *req)
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     httpd_resp_set_hdr(req, "Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'");
+    httpd_resp_sendstr_chunk(req, "<!doctype html><html lang=");
+    httpd_resp_sendstr_chunk(req, html_lang());
+    httpd_resp_sendstr_chunk(req, "><meta charset=utf-8><meta name=viewport content='width=device-width, initial-scale=1'><title>");
+    escaped(req, tr("声递 Wi-Fi"));
     httpd_resp_sendstr_chunk(req,
-        "<!doctype html><html lang=zh-CN><meta charset=utf-8><meta name=viewport content='width=device-width, initial-scale=1'>"
-        "<title>声递 Wi-Fi</title><style>main{max-width:28rem;margin:2rem auto;padding:1rem;font:17px system-ui}"
+        "</title><style>main{max-width:28rem;margin:2rem auto;padding:1rem;font:17px system-ui}"
         "label,input,select,button{display:block;margin:.5rem 0;font:inherit}input,select{width:100%;padding:.4rem;box-sizing:border-box}</style>"
-        "<main><h1>声递 Wi-Fi</h1><p>");
-    escaped(req, message);
+        "<main><h1>");
+    escaped(req, tr("声递 Wi-Fi"));
+    httpd_resp_sendstr_chunk(req, "</h1><p>");
+    escaped(req, tr(message));
     httpd_resp_sendstr_chunk(req, "</p>");
     if (busy) {
-        httpd_resp_sendstr_chunk(req, "<p><a href='/'>刷新状态</a>。热点用户现在可退出配网 Wi-Fi 并开启个人热点。</p></main>");
+        httpd_resp_sendstr_chunk(req, "<p><a href='/'>");
+        escaped(req, tr("刷新状态"));
+        httpd_resp_sendstr_chunk(req, "</a></p><p>");
+        escaped(req, tr("热点用户现在可退出配网 Wi-Fi 并开启个人热点。"));
+        httpd_resp_sendstr_chunk(req, "</p></main>");
         return httpd_resp_sendstr_chunk(req, NULL);
     }
     bool same_phone = strcmp(req->uri, "/?hotspot=1") == 0;
     if (saved_count) {
         httpd_resp_sendstr_chunk(req, "<form method=post action='/connect'><input type=hidden name=key value='");
         httpd_resp_sendstr_chunk(req, secret);
-        httpd_resp_sendstr_chunk(req, "'><label>已保存网络<select name=saved required><option value=''>请选择</option>");
+        httpd_resp_sendstr_chunk(req, "'><label>");
+        escaped(req, tr("已保存网络"));
+        httpd_resp_sendstr_chunk(req, "<select name=saved required><option value=''>");
+        escaped(req, tr("请选择"));
+        httpd_resp_sendstr_chunk(req, "</option>");
         for (size_t i = 0; i < saved_count; ++i) {
             char option[32];
             snprintf(option, sizeof(option), "<option value='%u'>", (unsigned)i);
@@ -119,15 +143,34 @@ static esp_err_t page(httpd_req_t *req)
             escaped(req, saved_names[i]);
             httpd_resp_sendstr_chunk(req, "</option>");
         }
-        httpd_resp_sendstr_chunk(req, "</select></label><button>连接已保存网络</button></form><hr>");
+        httpd_resp_sendstr_chunk(req, "</select></label><button>");
+        escaped(req, tr("连接已保存网络"));
+        httpd_resp_sendstr_chunk(req, "</button></form><hr>");
     }
-    httpd_resp_sendstr_chunk(req, same_phone
-        ? "<p>同一台手机配网并开热点。请先填写热点资料。</p><p><a href='/'>返回附近网络</a></p>"
-        : "<p><a href='/'>重新扫描</a> | <a href='/?hotspot=1'>用这台手机开热点</a></p>");
+    if (same_phone) {
+        httpd_resp_sendstr_chunk(req, "<p>");
+        escaped(req, tr("同一台手机配网并开热点。请先填写热点资料。"));
+        httpd_resp_sendstr_chunk(req, "</p><p><a href='/'>");
+        escaped(req, tr("返回附近网络"));
+        httpd_resp_sendstr_chunk(req, "</a></p>");
+    } else {
+        httpd_resp_sendstr_chunk(req, "<p><a href='/'>");
+        escaped(req, tr("重新扫描"));
+        httpd_resp_sendstr_chunk(req, "</a> | <a href='/?hotspot=1'>");
+        escaped(req, tr("用这台手机开热点"));
+        httpd_resp_sendstr_chunk(req, "</a></p>");
+    }
     httpd_resp_sendstr_chunk(req, "<form method=post action='/connect'><input type=hidden name=key value='");
     httpd_resp_sendstr_chunk(req, secret);
-    httpd_resp_sendstr_chunk(req, same_phone ? "'><input type=hidden name=network value=''>"
-        : "'><label>附近 Wi-Fi / 已开启的热点<select name=network><option value=''>请选择</option>");
+    if (same_phone) {
+        httpd_resp_sendstr_chunk(req, "'><input type=hidden name=network value=''>");
+    } else {
+        httpd_resp_sendstr_chunk(req, "'><label>");
+        escaped(req, tr("附近 Wi-Fi / 已开启的热点"));
+        httpd_resp_sendstr_chunk(req, "<select name=network><option value=''>");
+        escaped(req, tr("请选择"));
+        httpd_resp_sendstr_chunk(req, "</option>");
+    }
     wifi_ap_record_t *records = same_phone ? NULL : calloc(20, sizeof(*records));
     wifi_scan_config_t scan = {.scan_type = WIFI_SCAN_TYPE_ACTIVE, .scan_time.active = {.min = 30, .max = 75}};
     uint16_t count = 20;
@@ -146,12 +189,22 @@ static esp_err_t page(httpd_req_t *req)
         }
     }
     free(records);
-    httpd_resp_sendstr_chunk(req, same_phone
-        ? "<label>个人热点名称<input name=ssid maxlength=32 required></label>"
-        : "</select></label><label>或手填 Wi-Fi / 热点名称<input name=ssid maxlength=32></label>");
-    httpd_resp_sendstr_chunk(req,
-        "<label>密码<input name=password type=password maxlength=63 autocomplete=off></label>"
-        "<button>连接</button></form><p>其他手机的热点开启后可重新扫描并直接选择。若用这台手机开热点，提交后退出 声递 Wi-Fi，再开启个人热点和「最大兼容性」。</p></main>");
+    if (same_phone) {
+        httpd_resp_sendstr_chunk(req, "<label>");
+        escaped(req, tr("个人热点名称"));
+        httpd_resp_sendstr_chunk(req, "<input name=ssid maxlength=32 required></label>");
+    } else {
+        httpd_resp_sendstr_chunk(req, "</select></label><label>");
+        escaped(req, tr("或手填 Wi-Fi / 热点名称"));
+        httpd_resp_sendstr_chunk(req, "<input name=ssid maxlength=32></label>");
+    }
+    httpd_resp_sendstr_chunk(req, "<label>");
+    escaped(req, tr("密码"));
+    httpd_resp_sendstr_chunk(req, "<input name=password type=password maxlength=63 autocomplete=off></label><button>");
+    escaped(req, tr("连接"));
+    httpd_resp_sendstr_chunk(req, "</button></form><p>");
+    escaped(req, tr("其他手机的热点开启后可重新扫描并直接选择。若用这台手机开热点，提交后退出 声递 Wi-Fi，再开启个人热点和「最大兼容性」。"));
+    httpd_resp_sendstr_chunk(req, "</p></main>");
     return httpd_resp_sendstr_chunk(req, NULL);
 }
 
@@ -213,7 +266,9 @@ static esp_err_t submit(httpd_req_t *req)
     char saved[4];
     if (form_value(body, "saved", saved, sizeof(saved))) {
         if (strlen(saved) != 1 || saved[0] < '0' || (size_t)(saved[0] - '0') >= saved_count) {
-            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Choose a saved network");
+            httpd_resp_set_type(req, "text/plain; charset=utf-8");
+            httpd_resp_set_status(req, "400 Bad Request");
+            return httpd_resp_sendstr(req, tr("请选择已保存的网络。"));
         }
         next.saved_index = saved[0] - '0';
     } else {
@@ -221,11 +276,15 @@ static esp_err_t submit(httpd_req_t *req)
         if (!form_value(body, "ssid", next.network.ssid, sizeof(next.network.ssid)) ||
             !form_value(body, "network", chosen, sizeof(chosen)) ||
             !form_value(body, "password", next.network.password, sizeof(next.network.password))) {
-            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid Wi-Fi settings");
+            httpd_resp_set_type(req, "text/plain; charset=utf-8");
+            httpd_resp_set_status(req, "400 Bad Request");
+            return httpd_resp_sendstr(req, tr("Wi-Fi 参数无效。"));
         }
         if (!next.network.ssid[0]) strcpy(next.network.ssid, chosen);
         if (!next.network.ssid[0] || (next.network.password[0] && strlen(next.network.password) < 8)) {
-            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "SSID and password length");
+            httpd_resp_set_type(req, "text/plain; charset=utf-8");
+            httpd_resp_set_status(req, "400 Bad Request");
+            return httpd_resp_sendstr(req, tr("请检查网络名称和密码长度。"));
         }
     }
     xSemaphoreTake(state_lock, portMAX_DELAY);
@@ -236,8 +295,9 @@ static esp_err_t submit(httpd_req_t *req)
     }
     xSemaphoreGive(state_lock);
     if (!queued) {
+        httpd_resp_set_type(req, "text/plain; charset=utf-8");
         httpd_resp_set_status(req, "503 Service Unavailable");
-        return httpd_resp_sendstr(req, "Connection in progress");
+        return httpd_resp_sendstr(req, tr("正在连接中，请稍候。"));
     }
     httpd_resp_set_status(req, "303 See Other");
     httpd_resp_set_hdr(req, "Location", AP_URL);

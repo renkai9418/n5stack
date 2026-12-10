@@ -255,16 +255,16 @@ static bool request_audio(const char *action, const char *text, uint8_t *pcm, si
 {
 #if CONFIG_MAGEAI_DISPLAY_BOARD
     if (board_wifi_setup_active()) {
-        if (!quiet) status("busy", "Finish Wi-Fi setup first");
+        if (!quiet) status("busy", "请先退出配网。");
         return false;
     }
     if (capture_active && !stream) {
-        status("busy", "Release the recording button first.");
+        status("busy", "请先松开录音按钮。");
         return false;
     }
 #endif
     if (waiting_for) {
-        status("busy", "Wait for the workstation, or use link-reset after a disconnect.");
+        status("busy", "请等待工作站响应。");
         return false;
     }
     if (!session[0] && strcmp(action, "list") != 0 && strcmp(action, "transcribe") != 0) {
@@ -752,7 +752,7 @@ static void command(const char *line)
                 status("wifi-setup-pending", NULL);
             }
         } else if (waiting_for || capture_active || studio_transcript_pending) {
-            status("busy", "Finish the current operation first");
+            status("busy", "请等当前操作结束。");
         } else if (board_wifi_setup_active()) {
             esp_err_t err = board_wifi_setup_stop();
             status("wifi-setup-closed", err == ESP_OK ? "Wi-Fi setup closed" : esp_err_to_name(err));
@@ -923,11 +923,11 @@ static void command(const char *line)
     } else if (strcmp(line, "link-reset") == 0) {
 #if CONFIG_MAGEAI_DISPLAY_BOARD
         if (waiting_for && waiting_wifi) {
-            status("busy", "Wi-Fi request still running");
+            status("busy", "当前操作还在处理。");
             return;
         }
         if (capture_active) {
-            status("busy", "Release the recording button first.");
+            status("busy", "请先松开录音按钮。");
             return;
         }
         release_audio();

@@ -182,6 +182,7 @@ static lv_obj_t *choice_panel;
 static lv_obj_t *choice_overlay;
 static lv_obj_t *choice_sheet;
 static lv_obj_t *choice_sheet_title;
+static lv_obj_t *choice_collapse_label;
 static lv_obj_t *choice_expand;
 static lv_obj_t *choice_keyboard;
 static lv_obj_t *choice_entry;
@@ -1161,7 +1162,12 @@ static const char *studio_text(const cJSON *app, const char *name)
 {
     if (!strcmp(name, "title") && !strcmp(field(app, "kind"), "merge-2048") &&
         !strcmp(field(app, "slug"), "mageai-2048")) return "2048";
-    if (board_ui_language() != BOARD_UI_ZH) {
+    const board_ui_language_t current = board_ui_language();
+    if (current == BOARD_UI_JA) {
+        const char *japanese = field(cJSON_GetObjectItemCaseSensitive(app, "japanese"), name);
+        if (japanese[0]) return japanese;
+    }
+    if (current != BOARD_UI_ZH) {
         const char *english = field(cJSON_GetObjectItemCaseSensitive(app, "english"), name);
         if (english[0]) return english;
     }
@@ -2486,7 +2492,7 @@ static void show_shell(shell_page_t page)
 #endif
             detail(content, studio_text(saved, "title"), studio_text(saved, "description"));
             if (!strcmp(field(saved, "kind"), "page")) {
-                label_width(label(content, field(saved, "content"), &font_body, INK), LV_LABEL_LONG_WRAP);
+                label_width(label(content, studio_text(saved, "content"), &font_body, INK), LV_LABEL_LONG_WRAP);
             } else {
                 const cJSON *seconds = cJSON_GetObjectItemCaseSensitive(saved, "seconds");
                 char time[12];
@@ -2664,7 +2670,9 @@ static void create_ui(void)
 
     chat_state = inline_row(nav, 4);
     state_dot = dot(chat_state, 5, GOOD);
-    state_label = label(chat_state, tr("就绪"), &font_small, GOOD);
+    state_copy = "就绪";
+    current_state_color = GOOD;
+    state_label = label(chat_state, tr(state_copy), &font_small, GOOD);
     choice_expand = label(chat_state, LV_SYMBOL_UP, &lv_font_montserrat_14, ACCENT);
     lv_obj_add_flag(choice_expand, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_event_cb(chat_state, open_choice_sheet, LV_EVENT_CLICKED, NULL);
@@ -2778,7 +2786,7 @@ static void create_ui(void)
     lv_obj_t *sheet_header = row(choice_sheet);
     choice_sheet_title = label(sheet_header, "", &font_title, INK);
     lv_obj_t *collapse = control(sheet_header, PANEL, true);
-    label(collapse, tr("收起"), &font_small, INK);
+    choice_collapse_label = label(collapse, tr("收起"), &font_small, INK);
     lv_obj_add_event_cb(collapse, close_choice_sheet, LV_EVENT_CLICKED, NULL);
     choice_panel = column(choice_sheet, 8);
     lv_obj_set_flex_grow(choice_panel, 1);
@@ -3544,16 +3552,28 @@ static void draw_items(const cJSON *records, bool chat, int32_t scroll, bool fol
 
 static void refresh_language(void)
 {
+    update_battery(NULL);
     update_network_labels();
     show_shell(shell_page);
     lv_label_set_text_static(discard_text, tr("放弃"));
     lv_label_set_text_static(redo_text, tr("重录"));
     lv_label_set_text_static(draft_heading, tr("转写草稿"));
+    lv_label_set_text_static(choice_collapse_label, tr("收起"));
     lv_label_set_text_static(record_text, tr(recording_active ? "松手转写" :
-        transcription_pending ? tr("转写中") : tr("按住说话")));
+        transcription_pending ? "转写中" : "按住说话"));
     if (state_copy) set_turn_status(state_copy, current_state_color);
     if (visible_view == VIEW_HISTORY && chat_title_is_placeholder) {
         lv_label_set_text(chat_title, tr("会话"));
+    }
+    if (visible_choice) {
+        const bool collapsed = choice_collapsed;
+        cJSON *choice = cJSON_Duplicate(visible_choice, true);
+        if (choice) {
+            render_choice(NULL);
+            render_choice(choice);
+            choice_collapsed = collapsed;
+            cJSON_Delete(choice);
+        }
     }
     const int32_t scroll = lv_obj_get_scroll_y(items);
     draw_items(visible_items, visible_view == VIEW_HISTORY, scroll, false);
