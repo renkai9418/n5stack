@@ -72,7 +72,10 @@ static atomic_bool reconnect;
 static QueueHandle_t jobs;
 static QueueHandle_t results;
 static char previous_session[33];
-static char previous_request[47];
+static char previous_request[REQUEST_ID_CAPACITY];
+static portMUX_TYPE send_lock = portMUX_INITIALIZER_UNLOCKED;
+static send_gate_t send_gate;
+static atomic_bool workstation_unpaired;
 
 static struct {
     char session[33];
@@ -256,6 +259,16 @@ esp_err_t board_http_exchange(esp_http_client_handle_t client, const void *body,
         written += (size_t)sent;
     }
 
+    return board_http_read_response(client, response, capacity, response_length, status_code);
+}
+
+esp_err_t board_http_read_response(esp_http_client_handle_t client, char *response, size_t capacity,
+    size_t *response_length, int *status_code)
+{
+    if (response_length) *response_length = 0;
+    if (status_code) *status_code = 0;
+    if (!client || !response || !capacity) return ESP_ERR_INVALID_ARG;
+    response[0] = '\0';
     const int64_t content_length = esp_http_client_fetch_headers(client);
     if (content_length < 0) {
         esp_http_client_close(client);
@@ -290,7 +303,8 @@ esp_err_t board_http_exchange(esp_http_client_handle_t client, const void *body,
         if (chunk == 0) break;
         total += (size_t)chunk;
     }
-    if (!esp_http_client_is_complete_data_received(client)) {
+    if ((content_length > 0 && (size_t)content_length != total) ||
+        !esp_http_client_is_complete_data_received(client)) {
         esp_http_client_close(client);
         return ESP_ERR_HTTP_INCOMPLETE_DATA;
     }
@@ -418,21 +432,29 @@ static cJSON *mutate(const wifi_job_t *job, wifi_result_t *result)
         strlcpy(result->error, "Session unavailable", sizeof(result->error));
         return NULL;
     }
-    char id[47];
+    char id[REQUEST_ID_CAPACITY];
     snprintf(id, sizeof(id), "%lld-%08lx%08lx%08lx%08lx", (long long)server_ms,
         (unsigned long)esp_random(), (unsigned long)esp_random(),
         (unsigned long)esp_random(), (unsigned long)esp_random());
     cJSON *payload = cJSON_CreateObject();
-    cJSON_AddStringToObject(payload, "requestId", id);
-    cJSON_AddNumberToObject(payload, "fence", session_context.fence);
-    cJSON_AddStringToObject(payload, is_send ? "text" : "turnId", is_send ? job->text : session_context.turn);
-    char *body = cJSON_PrintUnformatted(payload);
+    const bool complete = payload && cJSON_AddStringToObject(payload, "requestId", id) &&
+        cJSON_AddNumberToObject(payload, "fence", session_context.fence) &&
+        cJSON_AddStringToObject(payload, is_send ? "text" : "turnId", is_send ? job->text : session_context.turn);
+    char *body = complete ? cJSON_PrintUnformatted(payload) : NULL;
     cJSON_Delete(payload);
     if (!body) {
         snprintf(result->error, sizeof(result->error), "Out of memory");
         return NULL;
     }
     if (is_send) {
+        portENTER_CRITICAL(&send_lock);
+        const bool dispatch = send_publish(&send_gate, job->seq, id);
+        portEXIT_CRITICAL(&send_lock);
+        if (!dispatch) {
+            cJSON_free(body);
+            strlcpy(result->error, "Send expired", sizeof(result->error));
+            return NULL;
+        }
         strcpy(previous_session, job->session);
         strcpy(previous_request, id);
         strcpy(result->request_id, id);
@@ -447,6 +469,10 @@ static cJSON *mutate(const wifi_job_t *job, wifi_result_t *result)
 
 static cJSON *process_job(const wifi_job_t *job, wifi_result_t *result)
 {
+    if (board_wifi_unpaired()) {
+        strlcpy(result->error, WIFI_WORKSTATION_UNPAIRED, sizeof(result->error));
+        return NULL;
+    }
     if (!atomic_load(&online)) {
         snprintf(result->error, sizeof(result->error), "Wi-Fi offline");
         return NULL;
@@ -505,6 +531,7 @@ static cJSON *process_job(const wifi_job_t *job, wifi_result_t *result)
         const char *id = job->text[0] ? job->text :
             strcmp(job->session, previous_session) == 0 ? previous_request : NULL;
         if (operation_id_valid(id)) {
+            strcpy(result->request_id, id);
             snprintf(path, sizeof(path), "/sessions/%s/receipt?requestId=%s", job->session, id);
             return call(path, NULL, 0, NULL, false, result);
         }
@@ -537,7 +564,14 @@ static void network_task(void *arg)
         if (xQueueReceive(jobs, &job, pdMS_TO_TICKS(250)) == pdTRUE) {
             wifi_result_t result = {.seq = job->seq};
             strcpy(result.action, job->action);
+            strcpy(result.session, job->session);
             result.data = process_job(job, &result);
+            if (!strcmp(result.error, WIFI_WORKSTATION_UNPAIRED)) {
+                // A successful re-pair restarts the board. Keep Wi-Fi and Studio settings.
+                memset(&session_context, 0, sizeof(session_context));
+                previous_session[0] = previous_request[0] = '\0';
+                atomic_store(&workstation_unpaired, true);
+            }
             if (job->stream && !result.data) atomic_store(&job->stream->cancelled, true);
             board_voice_stream_release(job->stream);
             free(job->pcm);
@@ -835,7 +869,20 @@ const char *board_wifi_setup_poll(char *message, size_t capacity)
 
 bool board_wifi_configured(void)
 {
-    return configured || board_relay_configured();
+    return !board_wifi_unpaired() && (configured || board_relay_configured());
+}
+
+bool board_wifi_unpaired(void)
+{
+    return atomic_load(&workstation_unpaired);
+}
+
+bool board_wifi_close_send(uint32_t seq, char request_id[REQUEST_ID_CAPACITY])
+{
+    portENTER_CRITICAL(&send_lock);
+    const bool dispatched = send_close(&send_gate, seq, request_id);
+    portEXIT_CRITICAL(&send_lock);
+    return dispatched;
 }
 
 bool board_wifi_online(void)
@@ -865,7 +912,8 @@ bool board_wifi_ssid(char *ssid, size_t capacity)
 bool board_wifi_submit(uint32_t seq, const char *action, const char *session, const char *text,
     uint8_t *pcm, size_t bytes, board_voice_stream_t *stream)
 {
-    if (board_wifi_setup_active() || !board_wifi_online() || !jobs || (text && strlen(text) >= DRAFT_LIMIT)) {
+    if (board_wifi_unpaired() || board_wifi_setup_active() || !board_wifi_online() ||
+        !jobs || (text && strlen(text) >= DRAFT_LIMIT)) {
         return false;
     }
     wifi_job_t *job = calloc(1, sizeof(*job));
@@ -882,9 +930,16 @@ bool board_wifi_submit(uint32_t seq, const char *action, const char *session, co
     job->bytes = bytes;
     job->stream = stream;
     if (stream) board_voice_stream_retain(stream);
+    const bool sending = !strcmp(action, "send");
+    if (sending) {
+        portENTER_CRITICAL(&send_lock);
+        send_gate = (send_gate_t){.seq = seq};
+        portEXIT_CRITICAL(&send_lock);
+    }
     if (xQueueSend(jobs, &job, 0) == pdTRUE) {
         return true;
     }
+    if (sending) board_wifi_close_send(seq, NULL);
     board_voice_stream_release(stream);
     free(job);
     return false;

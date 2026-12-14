@@ -12,6 +12,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 SLOT_BYTES = 7 * 1024 * 1024
+BOARD_OFFSET = 24 + 8 + 256  # Image header, first segment header, esp_app_desc_t.
+BOARD_BYTES = 32
 USB_LAYOUT = {
     0x0: "bootloader.bin",
     0x8000: "partition-table.bin",
@@ -40,8 +42,13 @@ def read_build(build, idf):
         raise ValueError("Unexpected USB flash address map")
     files = {USB_LAYOUT[address]: (build / file).read_bytes() for address, file in segments.items()}
     app = files["app.bin"]
-    if len(app) < 80 or app[0] != 0xE9 or struct.unpack_from("<I", app, 32)[0] != 0xABCD5432:
+    if (len(app) < BOARD_OFFSET + BOARD_BYTES or app[0] != 0xE9
+            or struct.unpack_from("<I", app, 32)[0] != 0xABCD5432
+            or app[80:112].split(b"\0", 1)[0] != b"mageai_devboard"):
         raise ValueError("Invalid ESP-IDF application image")
+    descriptor = f"MAGEAI-BOARD:v1:{board_flags[0]}".encode("ascii").ljust(BOARD_BYTES, b"\0")
+    if app[BOARD_OFFSET:BOARD_OFFSET + BOARD_BYTES] != descriptor:
+        raise ValueError("Application board descriptor is missing or does not match sdkconfig")
     version = app[48:80].split(b"\0", 1)[0].decode("ascii")
     if not re.fullmatch(r"(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){2}", version):
         raise ValueError("Use a release version such as 1.0.0")
@@ -55,14 +62,15 @@ def read_build(build, idf):
         return subprocess.check_output([sys.executable, str(tool), "--quiet",
                                       str(ROOT / name)])
     legacy = partition("partitions.es3c40p.csv")
+    development = partition("partitions.display.csv")
     target = partition("partitions.ota.csv")
-    if files["partition-table.bin"] != target or len(legacy) != len(target):
+    if files["partition-table.bin"] != target or len(legacy) != len(target) or len(development) != len(target):
         raise ValueError("Built partition table does not match the migration layout")
     if not 0 < len(files["bootloader.bin"]) <= 0x8000:
         raise ValueError("Bootloader overlaps the partition table")
     if files["ota_data_initial.bin"] != b"\xff" * 0x2000:
         raise ValueError("OTA data initializer should select the first application")
-    return board_flags[0], version, files, (legacy, target)
+    return board_flags[0], version, files, (legacy, target, development)
 
 
 def main():

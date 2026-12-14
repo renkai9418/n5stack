@@ -15,6 +15,8 @@ from urllib.parse import urlencode
 
 import serial
 
+from board_console import open_console
+
 PREFIX = b"@mageai "
 SESSION_ID = re.compile(r"[0-9a-f]{32}")
 AUDIO_MAX_BYTES = 16_000 * 2 * 8
@@ -215,10 +217,7 @@ def main():
             parser.error("Invalid MAGEAI_DEVICE_TOKEN.")
         workstation = Workstation(int(os.environ.get("MAGEAI_DEVICE_PORT", 6772)), token)
     try:
-        with serial.Serial(port=None, baudrate=115200, timeout=1, write_timeout=3) as port:
-            port.port = args.serial_port
-            port.dtr = port.rts = False
-            port.open()
+        with open_console(args.serial_port, timeout=1) as port:
             lock = threading.Lock()
             stopped = threading.Event()
 

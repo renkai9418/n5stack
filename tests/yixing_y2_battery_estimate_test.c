@@ -1,13 +1,73 @@
 #include <assert.h>
+#include <string.h>
 #include "yixing_y2_battery_estimate.h"
 
-static void sample(int seconds, int level, y2_power_state_t charging, int expected)
+static y2_estimator_t state = Y2_ESTIMATOR_INIT;
+
+static y2_estimate_t sample(int seconds, int level, y2_power_state_t power, int expected)
 {
-    static int last_known = -1;
-    int held;
-    int result = y2_update_battery_estimate(level, charging, last_known, seconds * 1000000LL, &held);
-    assert(result == expected);
-    if (result >= 0) last_known = result;
+    const y2_estimate_t result = y2_update_battery_estimate(&state, level, power, seconds * 1000000LL);
+    assert((result.held ? -1 : result.percent) == expected);
+    assert((expected < 0) == (result.reason != NULL));
+    return result;
+}
+
+static void test_history_and_change(void)
+{
+    // Reproduce the 5% -> invalid charging voltage -> 91% sequence from the Y2 review.
+    for (int t = 0; t < 20; ++t) sample(t, 5, Y2_ON_BATTERY, -1);
+    sample(20, 5, Y2_ON_BATTERY, 5);
+    for (int t = 21; t < 821; ++t) {
+        y2_estimate_t r = sample(t, -1, y2_power_state(1, 4455), -1);
+        assert(r.percent < 0 && !r.held && !strcmp(r.reason, "voltage-range"));
+        assert(r.history_percent == 5 && r.history_age_s == t - 20);
+    }
+    for (int t = 821; t < 851; ++t) {
+        y2_estimate_t r = sample(t, 91, y2_power_state(0, 4055), -1);
+        assert(r.percent < 0 && !strcmp(r.reason, "settling"));
+    }
+    for (int t = 851; t < 860; ++t) {
+        y2_estimate_t r = sample(t, 91, Y2_ON_BATTERY, -1);
+        assert(r.percent < 0 && !strcmp(r.reason, "checking-change"));
+    }
+    sample(860, 91, Y2_ON_BATTERY, 91);
+    assert(sample(861, -1, Y2_CHARGING, -1).percent < 0);
+    // A short ADC failure can show a recent estimate, never an unbounded one.
+    state = (y2_estimator_t)Y2_ESTIMATOR_INIT;
+    assert(sample(0, -1, Y2_POWER_UNKNOWN, -1).history_percent < 0);
+    sample(1, 56, Y2_ON_BATTERY, -1);
+    sample(21, 56, Y2_ON_BATTERY, 56);
+    for (int t = 22; t < 81; ++t) {
+        y2_estimate_t r = sample(t, -1, Y2_POWER_UNKNOWN, -1);
+        assert(r.held && r.percent == 56 && r.history_age_s == t - 21);
+    }
+    y2_estimate_t expired = sample(81, -1, Y2_POWER_UNKNOWN, -1);
+    assert(!expired.held && expired.percent < 0 && expired.history_age_s == 60);
+    sample(82, 58, Y2_ON_BATTERY, 58);
+
+    // A downward correction of exactly 15 points also requires a stable window.
+    sample(83, -1, Y2_CHARGING, -1);
+    for (int t = 84; t < 114; ++t) assert(sample(t, 43, Y2_ON_BATTERY, -1).percent < 0);
+    for (int t = 114; t <= 122; ++t) sample(t, 43, Y2_ON_BATTERY, -1);
+    sample(123, 39, Y2_ON_BATTERY, -1);  // Outside the three-point band.
+    for (int t = 124; t < 130; ++t) sample(t, 39, Y2_ON_BATTERY, -1);
+    sample(130, -1, Y2_POWER_UNKNOWN, -1);
+    for (int t = 131; t < 140; ++t) sample(t, 39, Y2_ON_BATTERY, -1);
+    for (int t = 143; t < 152; ++t) {
+        sample(t, 39 + t % 4, Y2_ON_BATTERY, -1); // A sampling gap restarts confirmation.
+        sample(t, 39, Y2_ON_BATTERY, -1);         // Duplicate timestamps do not count.
+    }
+    sample(152, 39, Y2_ON_BATTERY, 39);
+
+    // Invalid charging samples cannot preserve a stale internal ramp baseline.
+    for (int t = 153; t < 220; ++t) assert(sample(t, -1, Y2_CHARGING, -1).percent < 0);
+    for (int t = 220; t < 233; ++t) sample(t, 88, Y2_CHARGING, -1);
+    sample(233, 88, Y2_CHARGING, 88);
+
+    // Once rechecking starts, jitter around the 15-point threshold cannot bypass the window.
+    sample(234, 73, Y2_ON_BATTERY, -1);
+    for (int t = 264; t < 273; ++t) sample(t, 73 + t % 2, Y2_ON_BATTERY, -1);
+    sample(273, 74, Y2_ON_BATTERY, 74);
 }
 
 int main(int argc, char **argv)
@@ -17,32 +77,35 @@ int main(int argc, char **argv)
     assert(y2_power_state(0, 4001) == Y2_ON_BATTERY);
     assert(y2_power_state(0, 4650) == Y2_POWER_UNKNOWN);
     assert(y2_power_state(-1, 4427) == Y2_POWER_UNKNOWN);
+    if (argc > 1 && argv[1][0] == 'r') {
+        test_history_and_change();
+        return 0;
+    }
     if (argc > 1 && argv[1][0] == 'h') {
-        int held;
-        assert(y2_update_battery_estimate(-1, Y2_CHARGING, 96, 0, &held) == -1 && held == 96);
-        assert(y2_update_battery_estimate(-1, Y2_POWER_UNKNOWN, 96, 500000, &held) == -1 && held == 96);
-        for (int t = 1; t < 35; t++) {
-            assert(y2_update_battery_estimate(-1, Y2_USB_IDLE, 96, t * 1000000LL, &held) == -1);
-            assert(held == 96);
+        sample(0, 96, Y2_ON_BATTERY, -1);
+        sample(20, 96, Y2_ON_BATTERY, 96);
+        assert(sample(21, -1, Y2_CHARGING, -1).percent < 0);
+        assert(sample(22, -1, Y2_POWER_UNKNOWN, -1).percent < 0);
+        for (int t = 23; t < 57; t++) {
+            y2_estimate_t r = sample(t, -1, Y2_USB_IDLE, -1);
+            assert(r.percent < 0 && !strcmp(r.reason, "checking-full"));
         }
-        assert(y2_update_battery_estimate(-1, Y2_USB_IDLE, 96, 35000000, &held) == 100 && held < 0);
-        assert(y2_update_battery_estimate(-1, Y2_POWER_UNKNOWN, 100, 35500000, &held) == -1 && held == 100);
-        for (int t = 36; t < 66; t++) {
-            assert(y2_update_battery_estimate(96, Y2_ON_BATTERY, 100, t * 1000000LL, &held) == -1);
-            assert(held == 100);
+        sample(57, -1, Y2_USB_IDLE, 100);
+        for (int t = 58; t < 88; t++) {
+            assert(sample(t, 96, Y2_ON_BATTERY, -1).percent < 0);
         }
         int percent = 100;
-        for (int t = 66; t <= 199; t++) {
-            int next = y2_update_battery_estimate(96, Y2_ON_BATTERY, percent, t * 1000000LL, &held);
-            if (t == 96 || t == 127 || t == 158 || t == 189) percent--;
-            assert(next == percent && held < 0);
+        for (int t = 88; t <= 221; t++) {
+            if (t == 118 || t == 149 || t == 180 || t == 211) percent--;
+            sample(t, 96, Y2_ON_BATTERY, percent);
         }
         assert(percent == 96);
         // Reconnecting USB without a charging edge must not promote 96 to full.
-        for (int t = 200; t <= 245; t++) {
-            assert(y2_update_battery_estimate(-1, Y2_USB_IDLE, 96, t * 1000000LL, &held) == -1);
-            assert(held == 96);
+        for (int t = 222; t < 281; t++) {
+            y2_estimate_t r = sample(t, -1, Y2_USB_IDLE, -1);
+            assert(r.held && r.percent == 96);
         }
+        assert(sample(281, -1, Y2_USB_IDLE, -1).percent < 0);
         return 0;
     }
     if (argc > 1 && argv[1][0] == 'u') {

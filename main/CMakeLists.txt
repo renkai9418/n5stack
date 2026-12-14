@@ -27,3 +27,7 @@ idf_component_register(SRCS ${sources} INCLUDE_DIRS "." REQUIRES ${dependencies}
 if(CONFIG_MAGEAI_DISPLAY_BOARD)
     target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=lwip_connect")
 endif()
+
+if(CONFIG_MAGEAI_OTA_UPDATES)
+    target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,-u,mageai_image_board")
+endif()

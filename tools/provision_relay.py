@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Copy a MageAI relay pairing file to an ES3C40P over its USB console."""
+"""Copy a MageAI relay pairing file to a display board over its USB console."""
 
 import argparse
 import json
 from pathlib import Path
+import re
 import time
 
-import serial
-
+from board_console import open_console
 from screen_snapshot import read_frame
 
 
@@ -23,6 +23,19 @@ def wait_for(port, buffer, predicate, deadline):
     raise TimeoutError("The ESP32 did not confirm the relay change.")
 
 
+def relay_profile(profile):
+    keys = ("directorUrl", "relayHostId", "desktopPublicKeyB64", "resumeToken", "deviceToken")
+    if not isinstance(profile, dict) or any(not isinstance(profile.get(key), str) for key in keys):
+        raise ValueError("the pairing file is missing relay credentials")
+    selected = {key: profile[key] for key in keys}
+    if "voiceToken" in profile:
+        voice = profile["voiceToken"]
+        if not isinstance(voice, str) or not re.fullmatch(r"[0-9a-f]{64}", voice):
+            raise ValueError("voiceToken must contain 64 lowercase hexadecimal characters")
+        selected["voiceToken"] = voice
+    return selected
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("port")
@@ -32,16 +45,14 @@ def main():
     if args.clear == bool(args.pairing_file):
         parser.error("provide a pairing file or --clear")
     if args.pairing_file:
-        profile = json.loads(args.pairing_file.read_text())
-        keys = ("directorUrl", "relayHostId", "desktopPublicKeyB64", "resumeToken", "deviceToken")
-        if not isinstance(profile, dict) or any(not isinstance(profile.get(key), str) for key in keys):
-            parser.error("the pairing file is missing relay credentials")
-        profile = {key: profile[key] for key in keys}
+        try:
+            profile = relay_profile(json.loads(args.pairing_file.read_text()))
+        except ValueError as exc:
+            parser.error(str(exc))
+        if "voiceToken" not in profile:
+            print("No voiceToken. The previous pairing's voice token will be cleared.")
 
-    with serial.Serial(port=None, baudrate=115200, timeout=0.1, write_timeout=3) as port:
-        port.port = args.port
-        port.dtr = port.rts = False
-        port.open()
+    with open_console(args.port, timeout=0.1) as port:
         buffer = bytearray()
         port.write(b"info\n")
         wait_for(port, buffer, lambda frame: "relayConfigured" in frame, time.monotonic() + 8)

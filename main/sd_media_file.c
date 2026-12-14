@@ -36,6 +36,7 @@ static void *file_realloc(void *p, size_t size) { return heap_caps_realloc(p, si
 
 #define INPUT_PER_PAGE 2048
 #define REPLACEMENT 0xfffd
+#define TEXT_IO_ERROR UINT32_MAX
 
 static bool accepts(const char *name, bool images)
 {
@@ -127,11 +128,11 @@ static uint32_t text_code(FILE *file, int encoding)
         if (lead >= 0xdc00) return REPLACEMENT;
         const uint32_t tail = (uint16_t)word(file, encoding == 1, &complete);
         if (complete && tail >= 0xdc00 && tail <= 0xdfff) return 0x10000 + ((lead - 0xd800) << 10) + tail - 0xdc00;
-        if (complete) fseek(file, -2, SEEK_CUR);
+        if (complete && fseek(file, -2, SEEK_CUR) != 0) return TEXT_IO_ERROR;
         return REPLACEMENT;
     }
     const int lead = fgetc(file);
-    if (lead == EOF) return REPLACEMENT;
+    if (lead == EOF) return TEXT_IO_ERROR;
     if (lead < 0x80) return lead;
     const int length = lead >= 0xc2 && lead <= 0xdf ? 2 : lead >= 0xe0 && lead <= 0xef ? 3 :
         lead >= 0xf0 && lead <= 0xf4 ? 4 : 0;
@@ -140,7 +141,7 @@ static uint32_t text_code(FILE *file, int encoding)
     for (int i = 1; i < length; ++i) {
         const int next = fgetc(file);
         if (next == EOF) return REPLACEMENT;
-        if ((next & 0xc0) != 0x80) { ungetc(next, file); return REPLACEMENT; }
+        if ((next & 0xc0) != 0x80) return ungetc(next, file) == EOF ? TEXT_IO_ERROR : REPLACEMENT;
         value = (value << 6) | (uint32_t)(next & 63);
     }
     if ((length == 3 && value < 0x800) || (length == 4 && value < 0x10000) ||
@@ -173,35 +174,57 @@ static unsigned append_code(char *text, uint32_t ch)
 
 static sd_media_status_t text_page(FILE *file, uint32_t page, sd_media_result_t *result)
 {
+    result->more = false;
+    result->data.text[0] = '\0';
     if (fseek(file, 0, SEEK_END) != 0) return SD_IO;
     const long length = ftell(file);
     if (length < 0 || fseek(file, 0, SEEK_SET) != 0) return SD_IO;
     unsigned char bom[3] = {0};
     const size_t got = fread(bom, 1, sizeof(bom), file);
-    if (got < sizeof(bom) && ferror(file)) return SD_IO;
+    if (ferror(file) || (got < sizeof(bom) && got < (unsigned long)length)) return SD_IO;
     const int encoding = bom[0] == 0xff && bom[1] == 0xfe ? 1 : bom[0] == 0xfe && bom[1] == 0xff ? 2 : 0;
     const unsigned header = encoding ? 2 : bom[0] == 0xef && bom[1] == 0xbb && bom[2] == 0xbf ? 3 : 0;
     const uint64_t start = header + (uint64_t)page * INPUT_PER_PAGE;
     if (start > (unsigned long)length) return SD_FORMAT;
     if (fseek(file, (long)start, SEEK_SET) != 0) return SD_IO;
-    if (page > 0 && encoding) {
+    if (page > 0 && encoding && start + 2 <= (unsigned long)length) {
         bool complete;
         const uint16_t first = (uint16_t)word(file, encoding == 1, &complete);
-        if (complete && (first < 0xdc00 || first > 0xdfff)) fseek(file, -2, SEEK_CUR);
-    } else if (page > 0) {
-        int first;
-        while ((first = fgetc(file)) != EOF && (first & 0xc0) == 0x80) {}
-        if (first != EOF) ungetc(first, file);
+        if (!complete || ferror(file)) return SD_IO;
+        if ((first < 0xdc00 || first > 0xdfff) && fseek(file, -2, SEEK_CUR) != 0) return SD_IO;
+    } else if (page > 0 && !encoding) {
+        // A UTF-8 sequence crossing the boundary has at most three trailing bytes.
+        for (unsigned i = 0; i < 3 && start + i < (unsigned long)length; ++i) {
+            const int first = fgetc(file);
+            if (first == EOF) return SD_IO;
+            if ((first & 0xc0) != 0x80) {
+                if (ungetc(first, file) == EOF) return SD_IO;
+                break;
+            }
+        }
     }
-    unsigned out = 0;
+    size_t out = 0;
     const uint64_t end = start + INPUT_PER_PAGE;
-    long position;
-    while ((position = ftell(file)) >= 0 && position < length && (uint64_t)position < end) {
-        out += append_code(result->data.text + out, text_code(file, encoding));
+    long position = ftell(file);
+    if (position < 0 || ferror(file)) return SD_IO;
+    while (position < length && (uint64_t)position < end) {
+        const uint32_t ch = text_code(file, encoding);
+        const long next = ftell(file);
+        if (ch == TEXT_IO_ERROR || ferror(file) || next <= position || (feof(file) && next < length)) {
+            result->data.text[0] = '\0';
+            return SD_IO;
+        }
+        // Reserve enough room for the largest UTF-8 scalar and the terminator.
+        if (sizeof(result->data.text) - out < 5) {
+            result->data.text[0] = '\0';
+            return SD_TOO_LARGE;
+        }
+        out += append_code(result->data.text + out, ch);
+        position = next;
     }
     result->data.text[out] = '\0';
     result->more = end < (unsigned long)length && position < length;
-    return ferror(file) || position < 0 ? SD_IO : SD_OK;
+    return SD_OK;
 }
 
 static bool image_buffer(sd_media_result_t *result, unsigned width, unsigned height,

@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs
 
-import serial
+from board_console import open_console
 
 PREFIX = b"@mageai "
 
@@ -29,10 +29,7 @@ def provision(serial_port, config, ssid, password):
     frame = PREFIX + json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n"
     if len(frame) > 2048:
         raise ValueError("配置过长。")
-    with serial.Serial(port=None, baudrate=115200, timeout=0.25, write_timeout=3) as port:
-        port.port = serial_port
-        port.dtr = port.rts = False
-        port.open()
+    with open_console(serial_port, timeout=0.25) as port:
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
             port.write(b"info\n")

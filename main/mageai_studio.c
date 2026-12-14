@@ -137,14 +137,14 @@ static bool stream_audio(esp_http_client_handle_t client, board_voice_stream_t *
 
 static cJSON *read_response(esp_http_client_handle_t client, studio_result_t *result)
 {
-    int64_t expected = esp_http_client_fetch_headers(client);
-    if (expected < 1 || expected >= STUDIO_RESPONSE_BYTES) return NULL;
-    char *bytes = heap_caps_malloc((size_t)expected + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    char *bytes = heap_caps_malloc(STUDIO_RESPONSE_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!bytes) return NULL;
-    const int length = esp_http_client_read_response(client, bytes, (int)expected);
-    cJSON *data = length == expected ? cJSON_ParseWithLength(bytes, (size_t)length) : NULL;
+    size_t length;
+    int status;
+    const esp_err_t err = board_http_read_response(client, bytes, STUDIO_RESPONSE_BYTES, &length, &status);
+    cJSON *data = err == ESP_OK && length ? cJSON_ParseWithLength(bytes, length + 1) : NULL;
     free(bytes);
-    if (esp_http_client_get_status_code(client) == 200 && cJSON_IsObject(data)) return data;
+    if (status == 200 && cJSON_IsObject(data)) return data;
     const cJSON *error = cJSON_GetObjectItemCaseSensitive(data, "error");
     if (cJSON_IsString(error)) strlcpy(result->error, error->valuestring, sizeof(result->error));
     cJSON_Delete(data);

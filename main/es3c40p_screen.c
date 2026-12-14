@@ -212,6 +212,7 @@ static cJSON *pending_items;
 static cJSON *visible_items;
 static cJSON *home_cache;
 static cJSON *chat_cache;
+static lv_obj_t *usage_content;
 static cJSON *pending_choice;
 static cJSON *visible_choice;
 static bool pending_incomplete;
@@ -371,7 +372,21 @@ typedef enum { FETCH_NONE, FETCH_PENDING, FETCH_READY, FETCH_ERROR } fetch_state
 static fetch_state_t studio_catalog_state;
 static fetch_state_t studio_app_state;
 static shell_page_t studio_run_parent = SHELL_STUDIO_APP;
-static int64_t studio_timer_end_us;
+#define STUDIO_APP_LIMIT 6
+typedef struct {
+    char slug[sizeof(studio_slug)];
+    int64_t end_us;
+} studio_timer_t;
+static studio_timer_t studio_timers[STUDIO_APP_LIMIT];
+
+static studio_timer_t *studio_timer_for(const char *slug)
+{
+    for (size_t i = 0; i < STUDIO_APP_LIMIT; ++i) {
+        if (!strcmp(studio_timers[i].slug, slug)) return &studio_timers[i];
+    }
+    return NULL;
+}
+
 static lv_obj_t *studio_timer_value;
 static tile_stack_t studio_game;
 static bool studio_game_started;
@@ -595,11 +610,12 @@ static void show_composer(void)
     lv_obj_set_flag(stop_button, LV_OBJ_FLAG_HIDDEN, !chat || !turn_active || voice);
     sync_choice_sheet();
     disable_control(record_button, transcription_pending);
-    disable_control(send_button, !draft_visible || send_pending || waiting_history || turn_read_only);
+    const bool checking = unconfirmed_session_id[0] != '\0';
+    disable_control(send_button, !draft_visible || send_pending || checking || waiting_history || turn_read_only);
     disable_control(discard_button, send_pending);
-    disable_control(redo_button, send_pending);
+    disable_control(redo_button, send_pending || checking);
     disable_control(stop_button, stop_pending);
-    const char *send_label = send_pending ? tr("发送中") : tr("发送");
+    const char *send_label = checking ? tr("待核对") : send_pending ? tr("发送中") : tr("发送");
     const char *stop_label = stop_pending ? tr("正在停止") : tr("停止");
     if (strcmp(lv_label_get_text(send_text), send_label)) lv_label_set_text_static(send_text, send_label);
     if (strcmp(lv_label_get_text(stop_text), stop_label)) lv_label_set_text_static(stop_text, stop_label);
@@ -714,20 +730,15 @@ static void update_clock_label(void)
     if (strcmp(lv_label_get_text(clock_label), text)) lv_label_set_text(clock_label, text);
 }
 
-static void update_battery_icon(void)
+static void update_battery_icon(int percent, bool charging)
 {
     static const char *const icons[] = {
         LV_SYMBOL_BATTERY_EMPTY, LV_SYMBOL_BATTERY_1, LV_SYMBOL_BATTERY_2,
         LV_SYMBOL_BATTERY_3, LV_SYMBOL_BATTERY_FULL,
     };
 #if CONFIG_MAGEAI_YIXING_Y2
-    bool held;
-    const int percent = board_y2_display_percent(&held);
-    const bool charging = board_y2_charging_state() > 0;
+    lv_obj_set_flag(battery_icon, LV_OBJ_FLAG_HIDDEN, !charging && percent < 0);
     lv_obj_set_flag(charge_icon, LV_OBJ_FLAG_HIDDEN, !charging);
-#else
-    const bool charging = false;
-    const int percent = board_battery_percent();
 #endif
     const int level = percent >= 0 && !charging ? (percent + 12) / 25 : 0;
     if (strcmp(lv_label_get_text(battery_icon), icons[level])) lv_label_set_text(battery_icon, icons[level]);
@@ -738,19 +749,24 @@ static void update_battery(lv_timer_t *timer)
     (void)timer;
     char text[16] = "--%";
 #if CONFIG_MAGEAI_YIXING_Y2
-    board_battery_sample();
-    bool held;
-    const int percent = board_y2_display_percent(&held);
-    if (percent >= 0) snprintf(text, sizeof(text), "%d%%%s", percent, held ? "*" : "");
-    const bool charging = board_y2_charging_state() > 0;
-    const char *label_text = percent == 0 && !charging && !held ? tr("电量低") : text;
+    // A language change should only repaint the last sample.
+    if (timer) board_battery_sample();
+    const board_y2_battery_t sample = board_y2_battery_snapshot();
+    const int percent = sample.estimate.percent;
+    const bool charging = sample.power == Y2_CHARGING;
+    const char *label_text = text;
+    if (percent < 0 && charging) label_text = tr("充电中");
+    else if (percent < 0 && sample.power == Y2_USB_IDLE) label_text = "USB";
+    else if (percent == 0 && !charging && !sample.estimate.held) label_text = tr("电量低");
+    else if (percent >= 0) snprintf(text, sizeof(text), "%d%%%s", percent, sample.estimate.held ? "*" : "");
 #else
+    const bool charging = false;
     const int percent = board_battery_sample();
     if (percent >= 0) snprintf(text, sizeof(text), "%d%%", percent);
     const char *label_text = text;
 #endif
     if (strcmp(lv_label_get_text(battery_label), label_text)) lv_label_set_text(battery_label, label_text);
-    update_battery_icon();
+    update_battery_icon(percent, charging);
 }
 
 static void check_screen_idle(void)
@@ -770,15 +786,19 @@ static void update_clock(lv_timer_t *timer)
         show_shell(SHELL_STORE);
         if (screen_awake) show_toast("导入已超时", NULL, WARN_SOFT);
     }
-    const int64_t remaining_us = timer_end_us - esp_timer_get_time();
-    if (studio_timer_end_us) {
-        const int64_t remaining = studio_timer_end_us - esp_timer_get_time();
+    const int64_t now = esp_timer_get_time();
+    const int64_t remaining_us = timer_end_us - now;
+    for (size_t i = 0; i < STUDIO_APP_LIMIT; ++i) {
+        studio_timer_t *countdown = &studio_timers[i];
+        if (!countdown->end_us) continue;
+        const bool visible = studio_timer_value && !strcmp(countdown->slug, studio_slug);
+        const int64_t remaining = countdown->end_us - now;
         if (remaining <= 0) {
-            studio_timer_end_us = 0;
+            *countdown = (studio_timer_t){0};
             set_screen_awake(true);
-            if (shell_page == SHELL_STUDIO_RUN) show_shell(SHELL_STUDIO_RUN);
+            if (visible) show_shell(SHELL_STUDIO_RUN);
             show_toast("计时结束", NULL, GOOD_SOFT);
-        } else if (studio_timer_value) {
+        } else if (visible) {
             const unsigned seconds = (unsigned)((remaining + 999999) / 1000000);
             char text[12];
             snprintf(text, sizeof(text), "%02u:%02u", seconds / 60, seconds % 60);
@@ -1192,7 +1212,6 @@ static bool select_studio_slug(const char *slug)
 {
     if (!slug || !slug[0] || strlen(slug) > 32) return false;
     if (strcmp(studio_slug, slug)) {
-        studio_timer_end_us = 0;
         studio_game_started = false;
     }
     strlcpy(studio_slug, slug, sizeof(studio_slug));
@@ -1317,7 +1336,7 @@ static esp_err_t save_studio_app(const cJSON *app, bool install)
             }
         }
     }
-    if (install && cJSON_GetArraySize(next) >= 6) {
+    if (install && cJSON_GetArraySize(next) >= STUDIO_APP_LIMIT) {
         cJSON_Delete(next);
         return ESP_ERR_NVS_NOT_ENOUGH_SPACE;
     }
@@ -1349,9 +1368,10 @@ static esp_err_t save_studio_app(const cJSON *app, bool install)
         cJSON_Delete(next);
         return err;
     }
+    studio_timer_t *countdown = studio_timer_for(slug);
+    if (countdown && (!install || strcmp(field(app, "kind"), "timer"))) *countdown = (studio_timer_t){0};
     cJSON_Delete(studio_installed);
     studio_installed = next;
-    studio_timer_end_us = 0;
     studio_game_started = false;
     return ESP_OK;
 }
@@ -1459,7 +1479,15 @@ static void toggle_studio_timer(lv_event_t *event)
     const cJSON *saved = installed_package(studio_slug);
     const cJSON *seconds = cJSON_GetObjectItemCaseSensitive(saved, "seconds");
     if (!board_app_package_valid(saved) || !cJSON_IsNumber(seconds)) return;
-    studio_timer_end_us = studio_timer_end_us ? 0 : esp_timer_get_time() + seconds->valueint * 1000000LL;
+    studio_timer_t *countdown = studio_timer_for(studio_slug);
+    if (countdown) {
+        *countdown = (studio_timer_t){0};
+    } else {
+        countdown = studio_timer_for("");
+        if (!countdown) return;
+        strlcpy(countdown->slug, studio_slug, sizeof(countdown->slug));
+        countdown->end_us = esp_timer_get_time() + seconds->valueint * 1000000LL;
+    }
     show_shell(SHELL_STUDIO_RUN);
 }
 
@@ -2122,6 +2150,9 @@ void board_screen_wifi_scan_result(const board_wifi_network_t *networks, size_t 
 
 static void show_shell(shell_page_t page)
 {
+#if CONFIG_MAGEAI_OTA_UPDATES
+    if (page != SHELL_ABOUT && mageai_ota_installing()) page = SHELL_ABOUT;
+#endif
     const bool entering_agent = shell_page != SHELL_AGENT && page == SHELL_AGENT;
     if (page == SHELL_TIMER && !timer_installed) page = SHELL_HOME;
     if (shell_page == SHELL_APP_IMPORT && page != SHELL_APP_IMPORT) {
@@ -2136,6 +2167,7 @@ static void show_shell(shell_page_t page)
 #endif
     sync_choice_sheet();
     wifi_settings_label = NULL;
+    usage_content = NULL;
     if (wifi_password) lv_textarea_set_text(wifi_password, "");
     wifi_password = wifi_device_feedback = wifi_device_submit = wifi_device_keyboard = wifi_device_reveal_label = NULL;
     workstation_status = NULL;
@@ -2206,6 +2238,7 @@ static void show_shell(shell_page_t page)
     lv_obj_t *action;
     switch (page) {
         case SHELL_USAGE:
+            usage_content = content;
             render_usage(content);
             break;
         case SHELL_SETTINGS: {
@@ -2353,6 +2386,7 @@ static void show_shell(shell_page_t page)
                 }
                 break;
             }
+            if (!timer_installed) menu_page(content, tr("专注计时"), SHELL_APP);
             if (studio_catalog_state == FETCH_NONE) request_catalog(0);
             if (studio_catalog_state == FETCH_PENDING) label(content, tr("正在加载应用市场"), &font_small, DIM);
             if (studio_catalog_state == FETCH_ERROR) label(content, tr("应用市场暂不可用"), &font_small, WARN);
@@ -2495,10 +2529,14 @@ static void show_shell(shell_page_t page)
                 label_width(label(content, studio_text(saved, "content"), &font_body, INK), LV_LABEL_LONG_WRAP);
             } else {
                 const cJSON *seconds = cJSON_GetObjectItemCaseSensitive(saved, "seconds");
+                const studio_timer_t *countdown = studio_timer_for(studio_slug);
+                const int64_t remaining = countdown ? countdown->end_us - esp_timer_get_time() : 0;
+                const unsigned value = countdown ? (unsigned)((remaining > 0 ? remaining + 999999 : 0) / 1000000) :
+                    (unsigned)seconds->valueint;
                 char time[12];
-                snprintf(time, sizeof(time), "%02u:%02u", (unsigned)seconds->valueint / 60, (unsigned)seconds->valueint % 60);
+                snprintf(time, sizeof(time), "%02u:%02u", value / 60, value % 60);
                 studio_timer_value = label(content, time, &lv_font_montserrat_24, ACCENT);
-                action = shell_button(content, tr(studio_timer_end_us ? "停止计时" : "开始计时"), ACCENT);
+                action = shell_button(content, tr(countdown ? "停止计时" : "开始计时"), ACCENT);
                 lv_obj_add_event_cb(action, toggle_studio_timer, LV_EVENT_CLICKED, NULL);
             }
             break;
@@ -2516,10 +2554,18 @@ void board_screen_settings(bool open)
 }
 
 #if CONFIG_MAGEAI_OTA_UPDATES
+bool board_screen_has_unsaved_text(void)
+{
+    if (!state_label || !lvgl_port_lock(0)) return true;
+    const bool unsaved = studio_note_length || (choice_entry && lv_textarea_get_text(choice_entry)[0]);
+    lvgl_port_unlock();
+    return unsaved;
+}
+
 void board_screen_ota_changed(void)
 {
     if (!state_label || !lvgl_port_lock(0)) return;
-    if (shell_page == SHELL_ABOUT) show_shell(SHELL_ABOUT);
+    if (shell_page == SHELL_ABOUT || mageai_ota_installing()) show_shell(SHELL_ABOUT);
     lvgl_port_unlock();
 }
 #endif
@@ -2638,12 +2684,13 @@ static void create_ui(void)
     lv_obj_center(charge_icon);
 #endif
     battery_label = label(battery, "--%", &font_small, DIM);
-    update_battery(NULL);
 #if CONFIG_MAGEAI_YIXING_Y2
+    board_battery_sample();
     lv_timer_create(update_battery, 1000, NULL);
 #else
     lv_timer_create(update_battery, 15000, NULL);
 #endif
+    update_battery(NULL);
     clock_label = label(header_left, "--:--", &font_small, DIM);
     lv_obj_t *header_right = inline_row(header, 6);
     connection_icon = label(header_right, LV_SYMBOL_WIFI, &lv_font_montserrat_14, DIM);
@@ -3721,6 +3768,12 @@ static void finish_view(const char *detail)
             cJSON_Delete(visible_items);
             visible_items = pending_items;
             pending_items = NULL;
+            if (!chat && usage_content) {
+                const int32_t position = lv_obj_get_scroll_y(usage_content);
+                lv_obj_clean(usage_content);
+                render_usage(usage_content);
+                lv_obj_scroll_to_y(usage_content, position, LV_ANIM_OFF);
+            }
         }
     } else {
         if ((shell_page == SHELL_AGENT || shell_page == SHELL_USAGE) && (!sync_failed || !pending_request_quiet)) {
@@ -3811,6 +3864,32 @@ void board_screen_pairing(const char *code)
     lvgl_port_unlock();
 }
 
+// Called under the LVGL lock only for a revoked binding, never for a lost connection.
+static void clear_workstation_view(void)
+{
+    workstation_reachable = workstation_bound = false;
+    clear_pending_view();
+    close_approval_confirmation(NULL);
+    render_choice(NULL);
+    dismiss_toast();
+    reset_voice_controls();
+    send_pending = stop_pending = choice_pending = false;
+    waiting_history = sync_failed = turn_active = turn_read_only = draft_visible = false;
+    cached_chat_active = cached_chat_read_only = cached_chat_title_is_placeholder = false;
+    chat_title_is_placeholder = false;
+    cached_chat_id[0] = cached_chat_title[0] = visible_session_id[0] = unconfirmed_session_id[0] = '\0';
+    displayed_turn[0] = displayed_reason[0] = '\0';
+    lv_label_set_text(draft_label, "");
+    set_turn_status("尚未绑定", WARN);
+    visible_view = VIEW_SESSIONS;
+    draw_items(NULL, false, 0, false);
+    cJSON_Delete(visible_items);
+    cJSON_Delete(home_cache);
+    cJSON_Delete(chat_cache);
+    visible_items = home_cache = chat_cache = NULL;
+    if (shell_page == SHELL_USAGE) show_shell(SHELL_WORKSTATION);
+}
+
 void board_screen_status(const char *status, const char *detail)
 {
     if (!state_label || !lvgl_port_lock(0)) return;
@@ -3849,11 +3928,7 @@ void board_screen_status(const char *status, const char *detail)
         }
     } else if (!strcmp(status, "workstation-reply")) {
         if (detail && !strcmp(detail, WIFI_WORKSTATION_UNPAIRED)) {
-            workstation_reachable = false;
-            workstation_bound = false;
-            if (waiting_history) set_turn_status("尚未绑定", WARN);
-            waiting_history = false;
-            clear_pending_view();
+            clear_workstation_view();
         } else {
             if (pending_view == VIEW_SESSIONS || pending_view == VIEW_HISTORY) {
                 workstation_reachable = detail && !strcmp(detail, "ok");
@@ -3904,8 +3979,12 @@ void board_screen_status(const char *status, const char *detail)
         set_turn_status("确认草稿", DIM);
         voice_presented_us = 0;
         voice_refresh_pending = shell_page == SHELL_AGENT;
+    } else if (!strcmp(status, "send-unconfirmed")) {
+        strlcpy(unconfirmed_session_id, detail, sizeof(unconfirmed_session_id));
+        send_pending = turn_active = false;
+        show_unconfirmed_delivery();
+        show_toast("发送结果未知", tr("正在核对原回执。"), WARN_SOFT);
     } else if (!strcmp(status, "discarded") || !strcmp(status, "no-draft") || !strcmp(status, "submitted") ||
-               !strcmp(status, "send-unconfirmed") ||
                !strcmp(status, "link-reset")) {
         if (!strcmp(status, "link-reset")) {
             workstation_reachable = false;
@@ -3913,17 +3992,12 @@ void board_screen_status(const char *status, const char *detail)
         }
         send_pending = false;
         draft_visible = false;
+        unconfirmed_session_id[0] = '\0';
         lv_label_set_text(draft_label, "");
         lv_obj_add_state(send_button, LV_STATE_DISABLED);
         if (!strcmp(status, "submitted")) {
-            unconfirmed_session_id[0] = '\0';
             turn_active = true;
             set_turn_status("发送中", WARN);
-        } else if (!strcmp(status, "send-unconfirmed")) {
-            strlcpy(unconfirmed_session_id, detail, sizeof(unconfirmed_session_id));
-            turn_active = false;
-            show_unconfirmed_delivery();
-            show_toast("发送结果未知", tr("正在核对原回执。"), WARN_SOFT);
         } else if (!turn_active) {
             set_turn_status("就绪", GOOD);
             dismiss_toast();
@@ -3985,6 +4059,10 @@ void board_screen_status(const char *status, const char *detail)
     } else if ((!strcmp(status, "receipt-accepted") || !strcmp(status, "receipt-rejected")) &&
                detail && !strcmp(detail, unconfirmed_session_id)) {
         unconfirmed_session_id[0] = '\0';
+        if (!strcmp(status, "receipt-accepted")) {
+            draft_visible = false;
+            lv_label_set_text(draft_label, "");
+        }
         if (visible_view == VIEW_HISTORY && !strcmp(visible_session_id, detail)) {
             if (!strcmp(status, "receipt-accepted")) {
                 set_turn_status("已送达", GOOD);

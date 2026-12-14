@@ -27,13 +27,15 @@ idf.py -B build-s3-16mb -D SDKCONFIG="$PWD/build-s3-16mb/sdkconfig" -D "SDKCONFI
 
 烧录前核对芯片和 Flash 容量。实际串口名取 `ls /dev/cu.*` 新出现的一项。
 
+两块屏幕板的非 OTA 开发版使用 [7 MiB 单应用分区表](partitions.display.csv)。首次切换请使用下面的新构建目录，避免复用旧的 6 MiB 配置。改变分区布局前先备份，烧录时需包含分区表。已启用 OTA 的设备请按[固件发布与升级](#固件发布与升级)构建和升级。
+
 ## ES3C40P 屏幕板
 
 板厂资料标注 ST7796S SPI 屏（320×480）、FT6336U I²C 触控和 ES8311 I²S 音频。用专用配置启用板载屏幕、触控、麦克风和 8 MB PSRAM。[板厂参数与引脚表](https://www.lcdwiki.com/zh/4.0inch_ESP32-S3_Display)
 
 ```sh
-idf.py -B build-es3c40p -D SDKCONFIG="$PWD/build-es3c40p/sdkconfig" -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.s3-16mb;sdkconfig.es3c40p" build
-idf.py -B build-es3c40p -D SDKCONFIG="$PWD/build-es3c40p/sdkconfig" -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.s3-16mb;sdkconfig.es3c40p" -p /dev/cu.usbmodemXXXX flash
+idf.py -B build-es3c40p-dev -D SDKCONFIG="$PWD/build-es3c40p-dev/sdkconfig" -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.s3-16mb;sdkconfig.es3c40p" build
+idf.py -B build-es3c40p-dev -D SDKCONFIG="$PWD/build-es3c40p-dev/sdkconfig" -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.s3-16mb;sdkconfig.es3c40p" -p /dev/cu.usbmodemXXXX flash
 ```
 
 屏幕上点 **Sessions** 并选会话，点 **Refresh** 取近期历史，点 **Stop** 请求取消任务。用配对码绑定后，按住 **Hold to talk** 录音，设备同时通过 Wi-Fi 把音频发给 Studio 转写。转写出现在可滚动的草稿区域，点 **Send** 才进入 Codex 会话，也可以点 **Discard**。串口 `mic-test` 命令读取 1 秒并报告采样数和幅度，不转写或提交。
@@ -76,7 +78,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -sha25
 
 #### 用手机配置或修改 Wi-Fi
 
-未保存网络的设备首次开机进入配网。之后点设备上的 **Wi-Fi** 可再次打开。用手机相机扫屏幕上的二维码加入 `Relay-xxxx`，也可以手动输入屏幕上的临时密码。配网热点用 WPA2 保护网页提交的网络密码。成功后、点 **Cancel** 或开启 5 分钟未完成时，配网热点关闭。系统可能自动弹出配网页，没弹时用浏览器打开 `http://192.168.4.1`。
+首次开机进入桌面。打开「设置 → Wi-Fi」，选择「在设备上连接」直接输入密码，或点「用手机重新配网」打开临时热点。用手机相机扫屏幕上的二维码加入 `Relay-xxxx`，也可以手动输入屏幕上的临时密码。配网热点用 WPA2 保护网页提交的网络密码。成功后、点 **Cancel** 或开启 5 分钟未完成时，配网热点关闭。系统可能自动弹出配网页，没弹时用浏览器打开 `http://192.168.4.1`。
 
 页面列出开发板扫描到的附近 2.4 GHz 网络，也可手填 SSID。设备拿到新网络的 IP 后才保存。密码有误或热点未打开时可以重试，退出配网会恢复原网络。配网页只修改 Wi-Fi 凭据，工作站绑定保留。未绑定工作站的新设备仍需要完成一次工作站绑定。
 
@@ -86,13 +88,15 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -sha25
 
 #### 通过公网中继连接工作站
 
-新版 ES3C40P 和义星 Y2 可通过设备码绑定电脑。两端各自能上网后，在设备上点「设置 → 工作站 → 显示配对码」，并在电脑客户端的「设备」页输入屏幕上的 8 位码。设备可以连手机热点，电脑可以连其他网络。设备保存绑定后会自动重启，再通过加密中继连接电脑。
+新版 ES3C40P 和义星 Y2 可通过设备码绑定电脑。两端各自能上网后，在设备上点「设置 → 绑定工作站 → 显示配对码」，并在电脑客户端的「设备」页输入屏幕上的 8 位码。设备可以连手机热点，电脑可以连其他网络。设备保存绑定后会自动重启，再通过加密中继连接电脑。
 
 在联调环境也可以导入工作站导出的中继配对文件。用 USB 把配对文件写到板子，再给板子选一个能上网的 Wi-Fi 或 2.4 GHz 手机热点。
 
 ```sh
 python tools/provision_relay.py /dev/cu.usbmodemXXXX /private/path/device-pairing.json
 ```
+
+配对文件中的可选字段 `voiceToken` 必须为 64 位小写十六进制字符串。导入旧格式文件会替换原绑定并清除其语音令牌。若未单独配置 Studio 令牌，需重新在线配对或另行配置语音服务。
 
 配置后，设备先通过 HTTPS 查询中继位置，再在 WebSocket 上校验配对时保存的工作站公钥。会话请求和回复通过端到端加密传输，录音通过 HTTPS 直达 Studio。串口 `info` 可查看 Wi-Fi IP 及中继连接状态。要恢复局域网连接，使用同一个工具加 `--clear` 移除中继配对，然后让板子与 Mac 连到同一网络。
 
@@ -114,11 +118,39 @@ python tools/provision_relay.py /dev/cu.usbmodemXXXX /private/path/device-pairin
 
 ```powershell
 $defaults = 'sdkconfig.defaults;sdkconfig.s3-16mb;sdkconfig.es3c40p;sdkconfig.yixing-y2'
-idf.py -B build-yixing-y2 -D "SDKCONFIG=$PWD/build-yixing-y2/sdkconfig" -D "SDKCONFIG_DEFAULTS=$defaults" build
-idf.py -B build-yixing-y2 -D "SDKCONFIG=$PWD/build-yixing-y2/sdkconfig" -D "SDKCONFIG_DEFAULTS=$defaults" -p COM3 flash
+idf.py -B build-yixing-y2-dev -D "SDKCONFIG=$PWD/build-yixing-y2-dev/sdkconfig" -D "SDKCONFIG_DEFAULTS=$defaults" build
+idf.py -B build-yixing-y2-dev -D "SDKCONFIG=$PWD/build-yixing-y2-dev/sdkconfig" -D "SDKCONFIG_DEFAULTS=$defaults" -p COM3 flash
 ```
 
-Y2 启动时会保持电池供电。短按电源键切换屏幕，长按约 2 秒释放电源自锁。顶栏每秒读取一次 GPIO17 的 12 位 ADC。按原厂算法，最近五次有效原始读数去掉最高、最低值，取中间三次的平均值，再校准、还原电池电压并查表。ADC 读取失败后重新收集五个样本。电池供电启动约 20 秒后显示首个百分比；放电时估算持续偏低 30 秒才下调，电压回升时保留当前值。充电信号连续两次一致后确认。充电时显示闪电。电压在 3400–4200 mV 的估算范围内时，等待约 20 秒，再连续确认五次读数，显示估算电量。已有电量读数时，估算值持续升高 30 次才上调 1 个百分点，充电中最高估算为 99%。充电时电压超出估算范围，会沿用已保存的有效电量，以 `87%*` 标记。充电信号结束且 USB 仍接着时，顶栏立即去掉闪电，确认期间继续显示上次电量。等待 30 秒后，连续五次采样落在这块板实测的 USB 供电识别区间（4350–4550 mV），才切换为 `100%`。该区间仅用于识别供电状态。满电拔线后先保留 100%，等待 30 秒让电压稳定。若新的电池估算持续偏低，每确认 30 秒下调 1 个百分点，直到显示值与估算值一致。连续确认电量已低至 0% 档时直接显示「电量低」。重新接线后若充电信号始终未开启，仍显示已保存的读数。没有已知电量时显示 `--%`。串口 `info` 与顶栏同步，沿用电量时带 `batteryPercentHeld: true`。估算到原先的 0% 档时显示「电量低」。串口 `info` 显示 `Yixing Y2`，并在有有效读数时返回 `batteryMillivolts`、`batteryPercent` 和 `charging`。`mic-test` 可检查一秒录音的采样数和幅度。`python tools/screen_snapshot.py COM3 y2.png` 可抓取 240 × 320 的界面。
+Y2 启动时会保持电池供电。短按电源键切换屏幕，长按约 2 秒释放电源自锁。串口 `info` 显示 `Yixing Y2`，`mic-test` 可检查一秒录音的采样数和幅度。`python tools/screen_snapshot.py COM3 y2.png` 可抓取 240 × 320 的界面。
+
+### Y2 电量显示
+
+顶栏每秒读取一次 GPIO17 的 12 位 ADC。最近五次有效读数去掉最高、最低值，取中间三次的平均值，再校准、换算电压并查表估算电量。ADC 读取失败会清空采样窗口。充电信号连续两次一致后确认。
+
+| 顶栏 | 含义 |
+| --- | --- |
+| `91%` | 当前估算。放电时持续偏低 30 秒才下调，电压短暂回升时保持当前值。确认降至 0% 档后显示「电量低」。 |
+| `91%*` | 临时沿用本次开机的最近估算，例如 ADC 暂时读错。满 60 秒后隐藏数字。重启后重新采样，不读取或写入旧版闪存电量缓存。 |
+| 闪电和「充电中」 | 已检测到充电，当前电压超出 3400–4200 mV 的估算范围，或仍在等待有效读数。恢复估算后显示闪电和百分比，充电期间上限为 99%。 |
+| `USB` | 充电信号未开启，电压落在这块样板的 USB 识别区间 4350–4550 mV，当前无可显示的百分比。只有符合满电确认条件，才显示 100%。 |
+| `--%` | 启动、拔线后等待稳定、复核大幅偏差或缺少有效数据。 |
+
+电池供电启动后通常先等待约 20 秒。离开充电或 USB 供电状态后先等待 30 秒。重新估算时，若与上次有效电量相差至少 15 个百分点，额外复核 10 次连续采样，最高与最低估算值相差至多 3 个百分点。读错、波动超限或采样间隔超过 2 秒会重新计数。过期的历史值只用于诊断和判断是否需要复核。
+
+充电时先等待稳定，再连续确认五次有效读数。已有近期估算且仍在充电时，估算值连续偏高 30 次才上调 1 个百分点。充电信号结束且仍接 USB 时，等待 30 秒后连续五次确认 USB 供电区间才显示 100%。满电拔线后若偏差较小，每确认 30 秒下调 1 个百分点。确认电量已低至 0% 档时优先显示「电量低」。
+
+串口 `info` 返回与顶栏同一次采样的诊断字段，便于排查供电切换时的变化。
+
+| 字段 | 含义 |
+| --- | --- |
+| `batteryPowerState`、`charging` | 供电判断为 `battery`、`charging`、`usb-idle` 或 `unknown`。充电信号未知时省略 `charging`。 |
+| `batteryEstimateState`、`batteryPercent`、`batteryPercentHeld` | `valid` 为有效估算，`held` 为短时沿用并附带 `batteryPercentHeld=true`，`unavailable` 时省略 `batteryPercent`。 |
+| `batteryHoldReason` | 暂无新估算的原因，例如 `voltage-range`、`settling`、`checking-change`、`adc-error`。 |
+| `batteryHistoryPercent`、`batteryHistoryAgeSeconds` | 本次开机最近的有效估算和距今秒数。即使过期也可供诊断，请勿把它当作当前电量。 |
+| `batteryAdcRaw`、`batteryAdcFiltered`、`batteryMillivolts` | 原始 ADC、滤波后的 ADC 和换算毫伏值，缺失时省略对应字段。USB 供电下的换算值不代表电芯实测端电压。 |
+
+### 自动息屏和唤醒
 
 Y2 默认在 30 秒无触控操作后关闭屏幕，ES3C40P 默认为 1 分钟。在「设置 → 自动息屏」可选 30 秒、1 分钟、2 分钟、5 分钟或保持亮屏，重启后保留所选时间。息屏后触摸屏幕即可唤醒，第一次触摸只负责唤醒。Y2 也可以短按电源键唤醒。Y2 息屏后暂停会话和回执轮询，亮屏后同步当前的会话、用量、工作站或应用市场页面。亮屏的会话可以继续追踪正在进行的回复和待确认回执。Wi-Fi 保持连接，设备端倒计时结束会亮屏提示。串口 `info` 可读取 `screenAwake` 和 `screenIdleSeconds`。
 
@@ -126,7 +158,13 @@ Y2 默认在 30 秒无触控操作后关闭屏幕，ES3C40P 默认为 1 分钟�
 
 Y2 和 ES3C40P 的对话页会显示 Markdown 标题、粗体、列表、引用、行内代码和代码块。表格会按数据行展开，每个字段单独显示，便于在小屏幕上纵向阅读。纯文本消息保留原来的显示方式。
 
+通过 Wi-Fi 发送指令后，如果结果不明，设备会保留并锁定原草稿。保持原会话打开，设备每隔至少 5 秒按原请求号查询回执，最多自动查询 4 次。刷新、重新进入原会话或网络重连后可继续核对。确认接收后清空草稿，明确失败后允许重试。点「放弃」会丢弃草稿并停止跟踪，已经发出的指令仍可能执行。重新输入前请先核对历史。
+
+临时断网时保留会话。收到明确的解绑通知后，设备关闭审批弹窗，清除原工作站的会话缓存和草稿，保留 Wi-Fi 设置。可在「绑定工作站」重新配对。
+
 ### 应用导入和 Studio 服务端转写
+
+从「我的应用 → 浏览」可安装内置的「专注计时」。通过应用包安装的计时器按应用分别计时，切换应用或浏览市场时会继续运行。
 
 从设备桌面进入「我的应用 → 导入应用」。手机、电脑与设备连接同一 Wi-Fi 后，手机可扫描屏幕上的二维码，电脑可在浏览器打开屏幕上的地址。导入路径固定为 `:8080/import`。如果浏览器保留了上一次的导入页，刷新后再选择 JSON 应用包。发送后，在设备屏幕上确认安装。应用包直接传到设备。安装后可从桌面打开，在「已安装」中管理。
 
@@ -160,7 +198,7 @@ ES3C40P 真机验收通过了左右显示方向、点击 Sessions 选会话、�
 
 ES3C40P 性能调试可用串口 `screen-bench`，测量连续 8 次全屏重绘。2026-11-10 在同一块板上各跑 3 轮取中位数。SPI 从 20 MHz 提升至 40 MHz，DMA 双缓冲从 24 行增至 48 行，触控读取间隔缩短至 12 ms，历史改为整批提交。全屏重绘由 145.3 ms/帧降至 78.4 ms/帧。通过 USB 刷新同一份历史并等设备可处理下一条命令，由 1,671 ms 降至 168 ms。全屏重绘数据不等同于局部滚动的帧率。
 
-草稿保存在设备运行内存中。打开同一个会话或刷新历史会保留草稿。ES3C40P 上有草稿时，先处理原会话的草稿，再切换到另一个会话。部分 Mac 的 USB 串口在关闭并重开时会重启设备，联调显示草稿时保持同一个串口连接。
+草稿保存在设备运行内存中。打开同一个会话或刷新历史会保留草稿。ES3C40P 上有草稿时，先处理原会话的草稿，再切换到另一个会话。macOS 上的串口工具会对识别为 Espressif 原生 USB Serial/JTAG（`303a:1001`）的端口在打开前置位 DTR、RTS。其他串口保持原设置。部分串口重连可能重启设备，联调时请先处理草稿。
 
 同一块板的第二轮优化将 DMA 双缓冲增至 64 行，启用性能编译，并将中文字库提高至 18 px、4 位灰阶。全屏重绘降至 69.3 ms/帧，刷新同一份历史降至 153 ms。显示 SPI 仍为 40 MHz。
 
@@ -179,9 +217,10 @@ ES3C40P 连接轻量工作站时，实测使用原 Wi-Fi 读取 Codex 旧会话�
 2026-11-11 烧录新版工作台。开发板通过原 Wi-Fi 自动取得真实 Codex 配额和会话状态。串口诊断验证了板载麦克风采音，并用与触屏共用的固件命令提交普通选项。开发板收到真实 Codex 回合继续后的回复及完成状态。Mac 本地管理页另外用真实命令审批验证了取消，设备凭据无法访问 Mac 审批接口。新版界面的实际触屏点按、14 px 可读性和录音时延留待现场核对。
 
 同日按界面原型重做设备端，重新抓取并检查了 ES3C40P 的 320 × 480 首页、会话、草稿和普通选项画面。首页连续刷新真实数据三次，随后通过原 Wi-Fi 完成发送、点选和接收 Codex 回复。增加界面任务的栈空间，TLS 缓冲改用板载 PSRAM。调试时可在 ESP-IDF 的 Python 环境中运行 `python tools/screen_snapshot.py /dev/cu.usbmodem101 screen.png` 保存当前 LVGL 主屏。
+
 ## 固件发布与升级
 
-在 [声递 Studio 固件升级](https://aistudio.gadgetlabs.cn/firmware) 通过 USB 备份和刷机。ES3C40P 与 Y2 使用各自的签名发布包。USB 包初始化两个 7 MiB 应用槽和 OTA 数据，并保留原地址的 NVS 与 PHY 分区。设备端在「设置 → 关于与更新」查询并安装新版本。
+在 [声递 Studio 固件升级](https://aistudio.gadgetlabs.cn/firmware) 通过 USB 备份和刷机。ES3C40P 与 Y2 使用各自的签名发布包。USB 包初始化两个 7 MiB 应用槽和 OTA 数据，并保留原地址的 NVS 与 PHY 分区。设备端在「设置 → 关于与更新」查询并安装新版本。安装前请先处理会话草稿、待回答内容和未保存的速记。安装过程中会停留在更新页并暂停录音入口。
 
 在 ESP-IDF 5.5.2 环境构建。示例为 ES3C40P，构建 Y2 时在末尾的 `sdkconfig.ota` 前加上 `sdkconfig.yixing-y2`，并换一个构建目录。
 
@@ -191,9 +230,23 @@ idf.py -B build-ota-es3c40p -D "SDKCONFIG=$PWD/build-ota-es3c40p/sdkconfig" -D "
 python tools/package_firmware.py build-ota-es3c40p <发布目录> --idf "$env:IDF_PATH" --key <签名私钥路径>
 ```
 
-打包工具从应用镜像读取版本并校验板型、分区、写入地址和容量。签名清单绑定板型、版本和文件摘要，发布电脑保存私钥，现有固件和刷机页面内置可信公钥。设备分段下载到空闲槽，传输中断时从当前分段已收到的位置继续，校验整包后才切换启动分区。启动自检确认屏幕、麦克风与 Wi-Fi 初始化。
+打包工具从应用镜像读取版本和板型，并校验分区、写入地址和容量。OTA 应用在偏移 `0x120` 处存放 32 字节板型标识。新工具会拒绝缺少标识或与构建配置不符的镜像。新固件在切换启动分区前也会核对标识。保留原 [6 MiB 分区表](partitions.es3c40p.csv) 供 USB 迁移识别。签名清单绑定板型、版本和文件摘要，发布电脑保存私钥，现有固件和刷机页面内置可信公钥。设备分段下载到空闲槽，传输中断时从当前分段已收到的位置继续，校验整包后才切换启动分区。启动自检确认屏幕、麦克风与 Wi-Fi 初始化。
 
 每次发布 OTA 时，将实际构建的固件源代码提交到 `main`，为同一提交打上 `v<版本号>` 标签，并在 GitHub Releases 上发布源码。构建官方镜像时使用该标签、上述 ESP-IDF 版本和仓库里的依赖锁文件。签名私钥保存在发布机，仓库内置的是验证公钥。
+
+### 离线回归测试
+
+在 ESP-IDF 5.5.2 环境下，使用相同测试版本号分别构建两块板的 OTA 镜像，再构建一份非 OTA 屏幕板镜像。以下检查使用本机 C 编译器和模拟串口，无需设备或签名密钥。按实际目录调整最后一条命令。
+
+```sh
+cc -I main main/yixing_y2_battery_estimate.c tests/yixing_y2_battery_estimate_test.c -o /tmp/n5-y2-test
+/tmp/n5-y2-test
+for mode in h u c r; do /tmp/n5-y2-test "$mode" || exit 1; done
+cc tests/sd_media_file_test.c -o /tmp/n5-sd-test && /tmp/n5-sd-test
+cc tests/workstation_send_test.c -o /tmp/n5-send-test && /tmp/n5-send-test
+python tests/board_console_test.py
+python tests/package_firmware_test.py "$IDF_PATH" build-ota-yixing-y2 build-ota-es3c40p build-es3c40p-dev
+```
 
 ## 开源许可证
 

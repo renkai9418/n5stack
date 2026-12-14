@@ -7,7 +7,7 @@ import json
 import time
 from pathlib import Path
 
-import serial
+from board_console import open_console
 
 
 PREFIX = b"@mageai "
@@ -38,10 +38,7 @@ def send(port, command, expected):
 
 
 def install(serial_port, package):
-    with serial.Serial(port=None, baudrate=115200, timeout=0.25, write_timeout=3) as port:
-        port.port = serial_port
-        port.dtr = port.rts = False
-        port.open()
+    with open_console(serial_port, timeout=0.25) as port:
         port.reset_input_buffer()
         send(port, f"\napp-import-begin {len(package)}".encode("ascii"), "app-import-ready")
         for offset in range(0, len(package), CHUNK_BYTES):

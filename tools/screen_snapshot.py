@@ -14,6 +14,8 @@ from pathlib import Path
 
 import serial
 
+from board_console import open_console
+
 WIDTH = 320
 HEIGHT = 480
 BYTE_COUNT = WIDTH * HEIGHT * 2
@@ -153,10 +155,7 @@ def main():
     parser.add_argument("port")
     parser.add_argument("output")
     args = parser.parse_args()
-    with serial.Serial(port=None, baudrate=115200, timeout=0.15, write_timeout=3) as port:
-        port.port = args.port
-        port.dtr = port.rts = False
-        port.open()
+    with open_console(args.port, timeout=0.15) as port:
         write_png(args.output, *read_snapshot(port))
 
 

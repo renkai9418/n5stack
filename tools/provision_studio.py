@@ -6,8 +6,7 @@ from pathlib import Path
 import re
 import time
 
-import serial
-
+from board_console import open_console
 from screen_snapshot import read_frame
 
 
@@ -32,10 +31,7 @@ def main():
     token = json.loads(args.credentials.read_text(encoding="utf-8"))["deviceToken"]
     if not isinstance(token, str) or re.fullmatch(r"[a-f0-9]{64}", token) is None:
         parser.error("credentials must contain a valid deviceToken")
-    with serial.Serial(port=None, baudrate=115200, timeout=0.15, write_timeout=3) as port:
-        port.port = args.port
-        port.dtr = port.rts = False
-        port.open()
+    with open_console(args.port, timeout=0.15) as port:
         configure(port, token)
     print("Studio voice token saved. The board is restarting.")
 

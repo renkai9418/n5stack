@@ -5,8 +5,7 @@
 #include "esp_log.h"
 #if CONFIG_MAGEAI_YIXING_Y2
 #include "esp_timer.h"
-#include "nvs.h"
-#include "yixing_y2_battery_estimate.h"
+#include "freertos/FreeRTOS.h"
 #endif
 
 #if CONFIG_MAGEAI_YIXING_Y2
@@ -25,47 +24,24 @@
 
 static adc_oneshot_unit_handle_t adc;
 static adc_cali_handle_t calibration;
-static atomic_int battery_mv = -1;
 #if CONFIG_MAGEAI_YIXING_Y2
-static atomic_int battery_estimate = -1;
-// Single snapshot so serial readers see the same value and held flag as the UI.
-#define BATTERY_PERCENT_HELD (1 << 8)
-static int last_known_percent = -1;
-static nvs_handle_t battery_nvs;
-static int persisted_percent = -1;
+// The UI is the sole producer. Keep ADC, charging signal and estimate from one tick together.
+static portMUX_TYPE snapshot_lock = portMUX_INITIALIZER_UNLOCKED;
+static board_y2_battery_t snapshot = {
+    .raw = -1, .filtered = -1, .millivolts = -1, .charging = -1, .power = Y2_POWER_UNKNOWN,
+    .estimate = {.percent = -1, .history_percent = -1, .history_age_s = -1, .reason = "startup"},
+};
+static y2_estimator_t estimator = Y2_ESTIMATOR_INIT;
 
-static void open_battery_history(void)
+board_y2_battery_t board_y2_battery_snapshot(void)
 {
-    if (battery_nvs) return;
-    // Wi-Fi initializes NVS after the screen task starts.
-    if (nvs_open("y2_battery", NVS_READWRITE, &battery_nvs) == ESP_OK) {
-        uint8_t stored;
-        if (nvs_get_u8(battery_nvs, "percent", &stored) == ESP_OK && stored <= 100) {
-            persisted_percent = stored;
-            if (last_known_percent < 0) last_known_percent = stored;
-        }
-    }
+    portENTER_CRITICAL(&snapshot_lock);
+    const board_y2_battery_t sample = snapshot;
+    portEXIT_CRITICAL(&snapshot_lock);
+    return sample;
 }
-
-int board_y2_display_percent(bool *held)
-{
-    const int snapshot = atomic_load(&battery_estimate);
-    *held = snapshot >= 0 && (snapshot & BATTERY_PERCENT_HELD);
-    return snapshot < 0 ? -1 : snapshot & ~BATTERY_PERCENT_HELD;
-}
-
-static void remember_percent(int percent, int64_t now)
-{
-    static int64_t retry_after;
-    if (percent < 0) return;
-    last_known_percent = percent;
-    if (!battery_nvs || percent == persisted_percent || now < retry_after) return;
-    if (nvs_set_u8(battery_nvs, "percent", percent) == ESP_OK && nvs_commit(battery_nvs) == ESP_OK) {
-        persisted_percent = percent;
-    } else {
-        retry_after = now + 30000000LL;
-    }
-}
+#else
+static atomic_int battery_mv = -1;
 #endif
 
 void board_battery_init(void)
@@ -97,7 +73,11 @@ void board_battery_init(void)
 
 int board_battery_millivolts(void)
 {
+#if CONFIG_MAGEAI_YIXING_Y2
+    return board_y2_battery_snapshot().millivolts;
+#else
     return atomic_load(&battery_mv);
+#endif
 }
 
 static int estimate_percent(int millivolts)
@@ -126,9 +106,8 @@ static int estimate_percent(int millivolts)
 int board_battery_percent(void)
 {
 #if CONFIG_MAGEAI_YIXING_Y2
-    bool held;
-    const int percent = board_y2_display_percent(&held);
-    return held ? -1 : percent;
+    const y2_estimate_t estimate = board_y2_battery_snapshot().estimate;
+    return estimate.held ? -1 : estimate.percent;
 #else
     return estimate_percent(board_battery_millivolts());
 #endif
@@ -138,7 +117,6 @@ int board_battery_sample(void)
 {
     int millivolts = -1;
 #if CONFIG_MAGEAI_YIXING_Y2
-    open_battery_history();
     board_y2_charging_sample();
     int raw;
     const bool valid = adc && adc_oneshot_read(adc, BATTERY_CHANNEL, &raw) == ESP_OK;
@@ -151,17 +129,21 @@ int board_battery_sample(void)
         const int measured = 2 * pin_mv + BATTERY_OFFSET_MV;
         if (measured >= 2500) millivolts = measured;
     }
-    atomic_store(&battery_mv, millivolts);
     const int charging = board_y2_charging_state();
+    const y2_power_state_t power = y2_power_state(charging, millivolts);
     const bool invalid_voltage = millivolts > BATTERY_ESTIMATE_MAX_MV || (charging == 1 && millivolts < 3400);
-    const int64_t now = esp_timer_get_time();
-    int held;
-    const int level = y2_update_battery_estimate(invalid_voltage ? -1 : estimate_percent(millivolts),
-        y2_power_state(charging, millivolts), last_known_percent, now, &held);
-    remember_percent(level, now);
-    int snapshot = level;
-    if (level < 0 && held >= 0) snapshot = held | BATTERY_PERCENT_HELD;
-    atomic_store(&battery_estimate, snapshot);
+    const int level = invalid_voltage ? -1 : estimate_percent(millivolts);
+    board_y2_battery_t sample = {
+        .raw = valid ? raw : -1, .filtered = filtered, .millivolts = millivolts, .charging = charging,
+        .power = power, .estimate = y2_update_battery_estimate(&estimator, level, power, esp_timer_get_time()),
+    };
+    if (!valid) sample.estimate.reason = "adc-error";
+    else if (filtered < 0) sample.estimate.reason = "adc-warmup";
+    else if (charging < 0) sample.estimate.reason = "charge-signal";
+    else if (power == Y2_POWER_UNKNOWN) sample.estimate.reason = "voltage-range";
+    portENTER_CRITICAL(&snapshot_lock);
+    snapshot = sample;
+    portEXIT_CRITICAL(&snapshot_lock);
 #else
     if (adc) {
         int sum = 0;

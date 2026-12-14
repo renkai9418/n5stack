@@ -8,6 +8,7 @@
 
 #include "cJSON.h"
 #include "esp_app_desc.h"
+#include "esp_app_format.h"
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
@@ -29,6 +30,13 @@
 #else
 #define UPDATE_BOARD "es3c40p"
 #endif
+
+// IDF places the custom descriptor directly after esp_app_desc_t in segment 0.
+// Keep this fixed-width field in sync with tools/package_firmware.py.
+const char mageai_image_board[32] __attribute__((section(".rodata_custom_desc"), used)) =
+    "MAGEAI-BOARD:v1:" UPDATE_BOARD;
+#define BOARD_OFFSET (sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t) + sizeof(esp_app_desc_t))
+_Static_assert(BOARD_OFFSET == 288, "Update the board descriptor offset in the packaging tool");
 
 typedef struct {
     char version[32];
@@ -225,11 +233,16 @@ static esp_err_t read_manifest(ota_release_t *release)
 
 static esp_err_t verify_partition(const esp_partition_t *partition, const ota_release_t *release)
 {
+    char board[sizeof(mageai_image_board)];
+    if (release->bytes < BOARD_OFFSET + sizeof(board)) return ESP_ERR_INVALID_SIZE;
+    esp_err_t err = esp_partition_read(partition, BOARD_OFFSET, board, sizeof(board));
+    if (err != ESP_OK) return err;
+    if (memcmp(board, mageai_image_board, sizeof(board)) != 0) return ESP_ERR_INVALID_RESPONSE;
+
     unsigned char *buffer = malloc(4096);
     if (!buffer) return ESP_ERR_NO_MEM;
     crypto_hash_sha256_state sha;
     crypto_hash_sha256_init(&sha);
-    esp_err_t err = ESP_OK;
     for (size_t offset = 0; offset < release->bytes; offset += 4096) {
         const size_t bytes = release->bytes - offset < 4096 ? release->bytes - offset : 4096;
         err = esp_partition_read(partition, offset, buffer, bytes);
@@ -292,7 +305,9 @@ static esp_err_t install_release(const ota_release_t *release)
     if (err == ESP_OK) {
         esp_app_desc_t app;
         err = esp_ota_get_partition_description(target, &app);
-        if (err == ESP_OK && strcmp(app.version, release->version)) err = ESP_ERR_INVALID_VERSION;
+        if (err == ESP_OK && strncmp(app.version, release->version, sizeof(app.version))) {
+            err = ESP_ERR_INVALID_VERSION;
+        }
     }
     if (err == ESP_OK) err = esp_ota_set_boot_partition(target);
     return err;

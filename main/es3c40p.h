@@ -13,6 +13,7 @@
 #include "sdkconfig.h"
 
 #if CONFIG_MAGEAI_YIXING_Y2
+#include "yixing_y2_battery_estimate.h"
 #define BOARD_NAME "Yixing Y2"
 #define BOARD_SCREEN_WIDTH 240
 #define BOARD_SCREEN_HEIGHT 320
@@ -21,7 +22,13 @@
 void board_y2_charging_init(i2c_master_bus_handle_t bus);
 void board_y2_charging_sample(void);
 int board_y2_charging_state(void);
-int board_y2_display_percent(bool *held);
+typedef struct {
+    int raw, filtered, millivolts, charging;
+    y2_power_state_t power;
+    y2_estimate_t estimate;
+} board_y2_battery_t;
+
+board_y2_battery_t board_y2_battery_snapshot(void);
 #else
 #define BOARD_NAME "ES3C40P"
 #define BOARD_SCREEN_WIDTH 320

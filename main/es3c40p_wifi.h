@@ -8,6 +8,7 @@
 #include "esp_err.h"
 #include "esp_http_client.h"
 #include "es3c40p_voice.h"
+#include "workstation_send.h"
 
 #define BOARD_ANSWER_MAX_BYTES 768
 #define BOARD_WIFI_SCAN_MAX 12
@@ -21,7 +22,8 @@ typedef struct {
 typedef struct {
     uint32_t seq;
     char action[16];
-    char request_id[47];
+    char session[33];
+    char request_id[REQUEST_ID_CAPACITY];
     cJSON *data;
     char error[96];
     bool delivery_unknown;
@@ -29,6 +31,7 @@ typedef struct {
 
 esp_err_t board_wifi_init(void);
 bool board_wifi_configured(void);
+bool board_wifi_unpaired(void);
 bool board_wifi_online(void);
 bool board_wifi_ip(char *address, size_t capacity);
 bool board_wifi_ssid(char *ssid, size_t capacity);
@@ -54,5 +57,8 @@ esp_err_t board_wifi_device_connect(const char *ssid, const char *password);
 bool board_wifi_submit(uint32_t seq, const char *action, const char *session,
     const char *text, uint8_t *pcm, size_t bytes, board_voice_stream_t *stream);
 bool board_wifi_take_result(wifi_result_t *result);
+bool board_wifi_close_send(uint32_t seq, char request_id[REQUEST_ID_CAPACITY]);
+esp_err_t board_http_read_response(esp_http_client_handle_t client, char *response, size_t capacity,
+    size_t *response_length, int *status_code);
 esp_err_t board_http_exchange(esp_http_client_handle_t client, const void *body, size_t body_size,
     char *response, size_t capacity, size_t *response_length, int *status_code);

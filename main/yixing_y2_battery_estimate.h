@@ -12,5 +12,28 @@ typedef enum {
 
 int y2_filter_battery_adc(int raw);
 y2_power_state_t y2_power_state(int charging, int millivolts);
-// A negative result means that no new SOC is available from these samples.
-int y2_update_battery_estimate(int level, y2_power_state_t power, int last_known, int64_t now_us, int *held);
+
+// History is scoped to this boot. Only accepted measurements refresh its age.
+typedef struct {
+    y2_power_state_t previous;
+    int last_percent;
+    int64_t last_us, settle_until_us, drop_since_us;
+    int highest_during_drop;
+    unsigned charge_valid_samples, charge_rise_samples, full_samples;
+    bool can_confirm_full, settling_from_full, need_baseline;
+    int check_low, check_high;
+    unsigned check_count;
+    int64_t check_us;
+} y2_estimator_t;
+
+#define Y2_ESTIMATOR_INIT { .previous = Y2_POWER_UNKNOWN, .last_percent = -1, .drop_since_us = -1 }
+
+typedef struct {
+    int percent;             // -1 when the header must not show a number.
+    bool held;
+    int history_percent;
+    int history_age_s;
+    const char *reason;      // NULL for a current estimate.
+} y2_estimate_t;
+
+y2_estimate_t y2_update_battery_estimate(y2_estimator_t *state, int level, y2_power_state_t power, int64_t now_us);
