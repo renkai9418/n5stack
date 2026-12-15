@@ -38,7 +38,9 @@ idf.py -B build-es3c40p-dev -D SDKCONFIG="$PWD/build-es3c40p-dev/sdkconfig" -D "
 idf.py -B build-es3c40p-dev -D SDKCONFIG="$PWD/build-es3c40p-dev/sdkconfig" -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.s3-16mb;sdkconfig.es3c40p" -p /dev/cu.usbmodemXXXX flash
 ```
 
-屏幕上点 **Sessions** 并选会话，点 **Refresh** 取近期历史，点 **Stop** 请求取消任务。用配对码绑定后，按住 **Hold to talk** 录音，设备同时通过 Wi-Fi 把音频发给 Studio 转写。转写出现在可滚动的草稿区域，点 **Send** 才进入 Codex 会话，也可以点 **Discard**。串口 `mic-test` 命令读取 1 秒并报告采样数和幅度，不转写或提交。
+在 ES3C40P 和义星 Y2 上，点 **Agent Link** 右侧的刷新图标，可更新 Agent 用量和已同步会话。图标在请求期间旋转。即使数据没有变化，成功后也会提示「已更新」。失败时会提示原因。自动同步成功时不弹提示。
+
+点会话查看近期历史，点 **Stop** 请求取消任务。用配对码绑定后，按住 **Hold to talk** 录音，设备同时通过 Wi-Fi 把音频发给 Studio 转写。转写出现在可滚动的草稿区域，点 **Send** 才进入 Codex 会话，也可以点 **Discard**。串口 `mic-test` 命令读取 1 秒并报告采样数和幅度，不转写或提交。
 
 ### Wi-Fi 联调
 
@@ -74,7 +76,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -sha25
 
 用上述配置启动 Orca，确认工作站日志里有 `Device HTTPS listening`。关闭占用开发板串口的 USB 桥，在 ESP-IDF 环境下运行 `python tools/provision_wifi.py /dev/cu.usbmodemXXXX /absolute/path/workstation.json`。打开它输出的本机页面，填 Wi-Fi 名称和密码。页面只监听 Mac 的回环接口，配置写到开发板的 NVS 后会关闭。设备把这次写入的证书作为 HTTPS 信任锚，局域网接口仍要求设备令牌。
 
-屏幕显示 **Wi-Fi ready** 后，USB 数据桥不再参与。用充电宝或 USB 电源独立供电，点 **Sessions**、选会话、按住 **Hold to talk** 说话。转写进入草稿，点 **Send** 后才提交。设备通过 Wi-Fi 刷新回复，也可点 **Refresh**。连接断开会自动重连；发送状态不明时可刷新核对。Mac 保持运行，当前只支持同一局域网。Mac 地址或证书变化时，更新工作站配置再通过 USB 重新配网；串口 `wifi-reset` 清除配网并回到 USB 模式。
+屏幕显示 **Wi-Fi ready** 后，USB 数据桥不再参与。用充电宝或 USB 电源独立供电，进入 **Agent Link**、选会话、按住 **Hold to talk** 说话。转写进入草稿，点 **Send** 后才提交。设备通过 Wi-Fi 刷新回复。连接断开会自动重连，发送状态不明时可重新进入原会话核对。Mac 保持运行，当前只支持同一局域网。Mac 地址或证书变化时，更新工作站配置再通过 USB 重新配网。串口 `wifi-reset` 清除配网并回到 USB 模式。
 
 #### 用手机配置或修改 Wi-Fi
 

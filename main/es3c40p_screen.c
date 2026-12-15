@@ -323,6 +323,8 @@ static lv_obj_t *chat_title;
 static lv_obj_t *agent_back_icon;
 static lv_obj_t *state_dot;
 static lv_obj_t *agent_sync;
+static lv_obj_t *agent_sync_icon;
+static bool agent_refreshing;
 static lv_obj_t *agent_connection;
 static lv_obj_t *agent_pair;
 static lv_obj_t *chat_state;
@@ -826,9 +828,58 @@ static void on_agent_back(lv_event_t *event)
     else show_shell(SHELL_HOME);
 }
 
+static void rotate_refresh_icon(void *icon, int32_t angle)
+{
+    lv_obj_set_style_transform_rotation(icon, angle % 3600, 0);
+}
+
+static void on_agent_refresh(lv_event_t *event)
+{
+    (void)event;
+    if (lv_obj_has_state(agent_sync, LV_STATE_DISABLED)) return;
+    if (!post("agent-refresh")) {
+        show_toast("刷新失败", "暂时无法加载，请重试。", WARN_SOFT);
+        return;
+    }
+    // Wait for the command loop to associate the tap with a list request.
+    // A background reply can still arrive while the tap is queued.
+    disable_control(agent_sync, true);
+    dismiss_toast();
+}
+
+static void start_agent_refresh(void)
+{
+    agent_refreshing = true;
+    lv_obj_set_style_text_color(agent_sync_icon, lv_color_hex(ACCENT), 0);
+    lv_anim_t anim;
+    lv_anim_init(&anim);
+    lv_anim_set_var(&anim, agent_sync_icon);
+    lv_anim_set_exec_cb(&anim, rotate_refresh_icon);
+    lv_anim_set_values(&anim, 0, 3600);
+    lv_anim_set_duration(&anim, 700);
+    lv_anim_set_repeat_count(&anim, LV_ANIM_REPEAT_INFINITE);
+    lv_anim_start(&anim);
+}
+
+static void stop_agent_refresh(bool success)
+{
+    agent_refreshing = false;
+    disable_control(agent_sync, false);
+    lv_obj_set_style_text_color(agent_sync_icon, lv_color_hex(DIM), 0);
+    lv_anim_t *anim = lv_anim_get(agent_sync_icon, rotate_refresh_icon);
+    if (success && anim) {
+        // Finish the current revolution even for a fast local reply.
+        lv_anim_set_repeat_count(anim, 1);
+    } else {
+        lv_anim_delete(agent_sync_icon, rotate_refresh_icon);
+        rotate_refresh_icon(agent_sync_icon, 0);
+    }
+}
+
 static void refresh_agent_chrome(void)
 {
     const bool chat = visible_view == VIEW_HISTORY;
+    if (chat && agent_refreshing) stop_agent_refresh(false);
     const char *icon = chat ? LV_SYMBOL_LEFT : LV_SYMBOL_HOME;
     if (strcmp(lv_label_get_text(agent_back_icon), icon)) lv_label_set_text_static(agent_back_icon, icon);
     if (!chat && strcmp(lv_label_get_text(chat_title), "Agent Link")) {
@@ -2154,6 +2205,7 @@ static void show_shell(shell_page_t page)
     if (page != SHELL_ABOUT && mageai_ota_installing()) page = SHELL_ABOUT;
 #endif
     const bool entering_agent = shell_page != SHELL_AGENT && page == SHELL_AGENT;
+    if (page != SHELL_AGENT && agent_refreshing) stop_agent_refresh(false);
     if (page == SHELL_TIMER && !timer_installed) page = SHELL_HOME;
     if (shell_page == SHELL_APP_IMPORT && page != SHELL_APP_IMPORT) {
         atomic_store(&app_import_session, 0);
@@ -2728,8 +2780,11 @@ static void create_ui(void)
     lv_obj_set_style_pad_all(agent_sync, 0, 0);
     lv_obj_set_style_bg_opa(agent_sync, LV_OPA_TRANSP, 0);
     lv_obj_set_style_bg_opa(agent_sync, LV_OPA_COVER, LV_STATE_PRESSED);
-    label(agent_sync, LV_SYMBOL_REFRESH, &lv_font_montserrat_14, DIM);
-    lv_obj_add_event_cb(agent_sync, on_action, LV_EVENT_CLICKED, "list");
+    lv_obj_set_style_opa(agent_sync, LV_OPA_COVER, LV_STATE_DISABLED);
+    agent_sync_icon = label(agent_sync, LV_SYMBOL_REFRESH, &lv_font_montserrat_14, DIM);
+    lv_obj_set_style_transform_pivot_x(agent_sync_icon, lv_pct(50), 0);
+    lv_obj_set_style_transform_pivot_y(agent_sync_icon, lv_pct(50), 0);
+    lv_obj_add_event_cb(agent_sync, on_agent_refresh, LV_EVENT_CLICKED, NULL);
 
     agent_pair = shell_button(body, tr("绑定工作站"), ACCENT);
     lv_obj_add_flag(agent_pair, LV_OBJ_FLAG_HIDDEN);
@@ -3729,6 +3784,24 @@ static bool pending_matches_view(void)
         (pending_view != VIEW_HISTORY || !strcmp(pending_session_id, visible_session_id)));
 }
 
+static bool should_report_sync_failure(void)
+{
+    return (shell_page == SHELL_AGENT || shell_page == SHELL_USAGE) && (!sync_failed || !pending_request_quiet);
+}
+
+static const char *agent_refresh_error(const char *detail)
+{
+    if (pending_incomplete) return "暂时无法加载，请重试。";
+    if (!detail) return "工作站未响应，请稍后重试。";
+    if (!strcmp(detail, "Wi-Fi offline")) return "请先连接 Wi-Fi";
+    if (!strcmp(detail, "Relay clock unavailable")) return "设备时间尚未同步，请稍后重试。";
+    if (!strcmp(detail, "Relay authentication failed")) return "中继认证失败，请检查工作站连接。";
+    if (!strcmp(detail, "Out of memory") || !strcmp(detail, "Relay out of memory")) return "设备内存不足";
+    if (!strcmp(detail, "Invalid workstation reply")) return "工作站返回的数据无效";
+    if (!strncmp(detail, "Relay ", 6)) return "中继连接失败，请检查网络和工作站。";
+    return "工作站暂不可达";
+}
+
 static void finish_view(const char *detail)
 {
     if (pending_view == VIEW_NONE) return;
@@ -3736,7 +3809,10 @@ static void finish_view(const char *detail)
         clear_pending_view();
         return;
     }
-    if (detail && !strcmp(detail, "ok") && !pending_incomplete) {
+    const bool manual = pending_view == VIEW_SESSIONS && agent_refreshing;
+    const bool success = detail && !strcmp(detail, "ok") && !pending_incomplete;
+    if (manual) stop_agent_refresh(success);
+    if (success) {
         const bool chat = pending_view == VIEW_HISTORY;
         const bool same_view = pending_view == visible_view &&
             (!chat || !strcmp(pending_session_id, visible_session_id));
@@ -3775,8 +3851,11 @@ static void finish_view(const char *detail)
                 lv_obj_scroll_to_y(usage_content, position, LV_ANIM_OFF);
             }
         }
+        if (manual) show_toast("已更新", NULL, GOOD_SOFT);
     } else {
-        if ((shell_page == SHELL_AGENT || shell_page == SHELL_USAGE) && (!sync_failed || !pending_request_quiet)) {
+        if (manual) {
+            show_toast("刷新失败", agent_refresh_error(detail), WARN_SOFT);
+        } else if (should_report_sync_failure()) {
             show_toast("同步失败", pending_incomplete ? tr("暂时无法加载，请重试。") :
                 tr("工作站未响应，请稍后重试。"), WARN_SOFT);
         }
@@ -3924,11 +4003,30 @@ void board_screen_status(const char *status, const char *detail)
         update_network_labels();
         if (!wifi_online) {
             workstation_reachable = false;
-            show_toast("连接断开", tr("正在重连。"), WARN_SOFT);
+            if (agent_refreshing && board_wifi_configured()) {
+                stop_agent_refresh(false);
+                sync_failed = true;
+                show_toast("刷新失败", "请先连接 Wi-Fi", WARN_SOFT);
+            } else {
+                show_toast("连接断开", tr("正在重连。"), WARN_SOFT);
+            }
+        }
+    } else if (!strcmp(status, "agent-refresh")) {
+        if (shell_page != SHELL_AGENT || visible_view != VIEW_SESSIONS) {
+            disable_control(agent_sync, false);
+        } else if (detail) {
+            disable_control(agent_sync, false);
+            show_toast("刷新失败", detail, WARN_SOFT);
+        } else {
+            start_agent_refresh();
         }
     } else if (!strcmp(status, "workstation-reply")) {
         if (detail && !strcmp(detail, WIFI_WORKSTATION_UNPAIRED)) {
             clear_workstation_view();
+            if (agent_refreshing) {
+                stop_agent_refresh(false);
+                show_toast("刷新失败", "请先绑定工作站", WARN_SOFT);
+            }
         } else {
             if (pending_view == VIEW_SESSIONS || pending_view == VIEW_HISTORY) {
                 workstation_reachable = detail && !strcmp(detail, "ok");
@@ -3988,6 +4086,7 @@ void board_screen_status(const char *status, const char *detail)
                !strcmp(status, "link-reset")) {
         if (!strcmp(status, "link-reset")) {
             workstation_reachable = false;
+            if (agent_refreshing) stop_agent_refresh(false);
             clear_pending_view();
         }
         send_pending = false;
@@ -4083,8 +4182,13 @@ void board_screen_status(const char *status, const char *detail)
         set_turn_status("就绪", GOOD);
     } else if (!strcmp(status, "link-timeout")) {
         workstation_reachable = false;
+        if (agent_refreshing) {
+            stop_agent_refresh(false);
+            show_toast("刷新失败", workstation_bound ? "工作站响应超时，请稍后重试。" : "请先绑定工作站", WARN_SOFT);
+        } else if (pending_view != VIEW_SESSIONS || should_report_sync_failure()) {
+            show_toast("工作站未响应", tr("请稍后重试。"), WARN_SOFT);
+        }
         clear_pending_view();
-        show_toast("工作站未响应", tr("请稍后重试。"), WARN_SOFT);
     } else if (!strcmp(status, "transcription-error") || !strcmp(status, "no-transcript")) {
         reset_voice_controls();
         set_turn_status("请重试", WARN);

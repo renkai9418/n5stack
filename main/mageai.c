@@ -107,6 +107,7 @@ static bool answer_recording;
 static bool last_wifi_online;
 static bool showing_history;
 static bool waiting_view;
+static bool waiting_list;
 static char waiting_session[SESSION_ID_LENGTH + 1];
 static char receipt_session[SESSION_ID_LENGTH + 1];
 static char receipt_request[REQUEST_ID_CAPACITY];
@@ -308,7 +309,8 @@ static bool request_audio(const char *action, const char *text, uint8_t *pcm, si
         return false;
     }
     waiting_wifi_poll = waiting_wifi && quiet;
-    waiting_view = !strcmp(action, "list") || !strcmp(action, "history") ||
+    waiting_list = !strcmp(action, "list");
+    waiting_view = waiting_list || !strcmp(action, "history") ||
         !strcmp(action, "ping") || !strcmp(action, "receipt");
     strlcpy(waiting_session, session, sizeof(waiting_session));
     waiting_transcript = strcmp(action, "transcribe") == 0;
@@ -354,6 +356,35 @@ static bool request(const char *action, const char *text)
 }
 
 #if CONFIG_MAGEAI_DISPLAY_BOARD
+// Only the Agent Link button asks for feedback. A list already in flight can
+// serve the tap, but a history, receipt or mutation must never complete it.
+static const char *refresh_agent_list(void)
+{
+#if CONFIG_MAGEAI_OTA_UPDATES
+    if (mageai_ota_installing()) return "正在安装更新";
+#endif
+    if (board_wifi_unpaired()) return "请先绑定工作站";
+    if (board_wifi_setup_active()) return "请先退出配网。";
+    if (board_wifi_configured()) {
+        if (!board_wifi_online()) return "请先连接 Wi-Fi";
+    }
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+    else if (!usb_serial_jtag_is_connected()) {
+        // Without a Wi-Fi binding the legacy USB bridge is the only transport.
+        return board_wifi_online() ? "请先绑定工作站" : "请先连接 Wi-Fi";
+    }
+#endif
+    if (showing_history || capture_active || studio_transcript_pending ||
+        deferred_wifi_command || deferred_wifi_choice[0]) return "请等当前操作结束。";
+    if (waiting_for) return waiting_list ? NULL : "请等待工作站响应。";
+    if (!request_audio("list", NULL, NULL, 0, true, NULL)) {
+        if (board_wifi_unpaired()) return "请先绑定工作站";
+        return board_wifi_online() ? "暂时无法加载，请重试。" : "请先连接 Wi-Fi";
+    }
+    last_poll = xTaskGetTickCount();
+    return NULL;
+}
+
 static void navigate(const char *id)
 {
     if (board_wifi_unpaired()) return;
@@ -1762,7 +1793,11 @@ void app_main(void)
             if (studio_transcript_pending && !studio_record_released && !strcmp(screen_command.line, "record-stop")) {
                 studio_record_released = screen_command.at_us;
             }
-            command(screen_command.line);
+            if (!strcmp(screen_command.line, "agent-refresh")) {
+                board_screen_status("agent-refresh", refresh_agent_list());
+            } else {
+                command(screen_command.line);
+            }
             free(screen_command.line);
         }
         recording_result_t recording;

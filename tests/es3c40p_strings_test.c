@@ -73,12 +73,18 @@ int main(void)
     assert(strcmp(tr("时区"), "Time Zone") == 0);
     assert(strcmp(tr("电量低"), "Low") == 0);
     assert(strcmp(tr("充电中"), "Charging") == 0);
+    assert(strcmp(tr("已更新"), "Updated") == 0);
+    assert(strcmp(tr("刷新失败"), "Refresh failed") == 0);
+    assert(strcmp(tr("请先连接 Wi-Fi"), "Connect to Wi-Fi first") == 0);
 
     board_ui_set_language(BOARD_UI_JA);
     assert(strcmp(tr("暂无绑定的 Agent"), "連携済みエージェントなし") == 0);
     assert(strcmp(tr("在工作站选择要同步的会话。"), "ワークステーションで同期するセッションを選んでください。") == 0);
     assert(strcmp(tr("声递 Wi-Fi"), "Relay Wi-Fi") == 0);
     assert(strcmp(tr("充电中"), "充電中") == 0);
+    assert(strcmp(tr("已更新"), "更新しました") == 0);
+    assert(strcmp(tr("刷新失败"), "更新に失敗しました") == 0);
+    assert(strcmp(tr("请先绑定工作站"), "先にワークステーションをペアリングしてください") == 0);
 
     board_ui_set_language(BOARD_UI_ZH);
     assert(strcmp(tr("暂无绑定的 Agent"), "暂无绑定的 Agent") == 0);
