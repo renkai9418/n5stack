@@ -77,6 +77,8 @@ static char previous_request[REQUEST_ID_CAPACITY];
 static portMUX_TYPE send_lock = portMUX_INITIALIZER_UNLOCKED;
 static send_gate_t send_gate;
 static atomic_bool workstation_unpaired;
+static atomic_bool relay_message_expansion;
+static atomic_bool workstation_history_browse;
 
 static struct {
     char session[33];
@@ -409,6 +411,12 @@ static cJSON *history(const char *session, wifi_result_t *result)
         return NULL;
     }
     if (!snapshot && session_denied(result->error)) session_context.session[0] = 0;
+    if (snapshot && board_relay_configured()) {
+        atomic_store(&relay_message_expansion, cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(snapshot, "messageExpansion")));
+    }
+    if (snapshot) {
+        atomic_store(&workstation_history_browse, cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(snapshot, "historyBrowse")));
+    }
     return snapshot;
 }
 
@@ -513,7 +521,17 @@ static cJSON *process_job(const wifi_job_t *job, wifi_result_t *result)
     if (!strcmp(job->action, "send") || !strcmp(job->action, "cancel")) {
         return mutate(job, result);
     }
-    char path[110];
+    char path[240];
+    if (!strcmp(job->action, "browse-history")) {
+        const size_t length = strlen(job->text);
+        if (!board_wifi_history_browse_available() || !length || length > 170 || strspn(job->text,
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != length) {
+            strlcpy(result->error, "Invalid history cursor", sizeof(result->error));
+            return NULL;
+        }
+        snprintf(path, sizeof(path), "/sessions/%s/history?browse=%s", job->session, job->text);
+        return call(path, NULL, 0, NULL, false, result);
+    }
     if (!strcmp(job->action, "read-more")) {
         if (!board_wifi_full_history_available()) {
             strlcpy(result->error, "Full history unavailable", sizeof(result->error));
@@ -521,7 +539,17 @@ static cJSON *process_job(const wifi_job_t *job, wifi_result_t *result)
         }
         // The full history does not include serverTime. It must never replace
         // the compact snapshot used to authorize session operations.
-        snprintf(path, sizeof(path), "/sessions/%s/history", job->session);
+        if (board_relay_configured()) {
+            const size_t length = strlen(job->text);
+            if (!length || length > 127 || strspn(job->text,
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != length) {
+                strlcpy(result->error, "Invalid message ID", sizeof(result->error));
+                return NULL;
+            }
+            snprintf(path, sizeof(path), "/sessions/%s/history?expand=%s", job->session, job->text);
+        } else {
+            snprintf(path, sizeof(path), "/sessions/%s/history", job->session);
+        }
         cJSON *history_data = call(path, NULL, 0, NULL, false, result);
         const char *id = field(cJSON_GetObjectItemCaseSensitive(history_data, "session"), "id");
         if (id && strcmp(id, job->session)) {
@@ -921,8 +949,12 @@ bool board_wifi_configured(void)
 
 bool board_wifi_full_history_available(void)
 {
-    // The relay protocol accepts only /history?compact=1.
-    return !board_wifi_unpaired() && configured && !board_relay_configured();
+    return !board_wifi_unpaired() && (board_relay_configured() ? atomic_load(&relay_message_expansion) : configured);
+}
+
+bool board_wifi_history_browse_available(void)
+{
+    return board_wifi_configured() && !board_wifi_unpaired() && atomic_load(&workstation_history_browse);
 }
 
 bool board_wifi_unpaired(void)

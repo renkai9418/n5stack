@@ -32,6 +32,7 @@ typedef struct {
 esp_err_t board_wifi_init(void);
 bool board_wifi_configured(void);
 bool board_wifi_full_history_available(void);
+bool board_wifi_history_browse_available(void);
 bool board_wifi_unpaired(void);
 bool board_wifi_online(void);
 bool board_wifi_ip(char *address, size_t capacity);

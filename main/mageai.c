@@ -316,7 +316,7 @@ static bool request_audio(const char *action, const char *text, uint8_t *pcm, si
     waiting_wifi_poll = waiting_wifi && quiet;
     waiting_list = !strcmp(action, "list");
     waiting_view = waiting_list || !strcmp(action, "history") || !strcmp(action, "read-more") ||
-        !strcmp(action, "ping") || !strcmp(action, "receipt");
+        !strcmp(action, "browse-history") || !strcmp(action, "ping") || !strcmp(action, "receipt");
     strlcpy(waiting_session, session, sizeof(waiting_session));
     waiting_transcript = strcmp(action, "transcribe") == 0;
     waiting_stop = strcmp(action, "cancel") == 0;
@@ -1410,7 +1410,10 @@ static void handle_wifi_result(wifi_result_t result)
     if (!strcmp(result.action, "read-more")) {
         board_screen_message_result(waiting_session, cJSON_GetObjectItemCaseSensitive(result.data, "messages"));
     }
-    if (!strcmp(result.action, "ping") || !strcmp(result.action, "read-more")) {
+    if (!strcmp(result.action, "browse-history")) {
+        board_screen_history_result(waiting_session, result.data);
+    }
+    if (!strcmp(result.action, "ping") || !strcmp(result.action, "read-more") || !strcmp(result.action, "browse-history")) {
         waiting_for = 0;
         waiting_wifi = false;
         waiting_wifi_poll = false;
@@ -1903,12 +1906,18 @@ void app_main(void)
                 board_screen_status("agent-refresh", refresh_agent_list());
             } else if (!strncmp(screen_command.line, "retry-session ", 14)) {
                 retry_session(screen_command.line + 14);
-            } else if (!strncmp(screen_command.line, "read-more ", 10)) {
-                const char *id = screen_command.line + 10;
+            } else if (!strncmp(screen_command.line, "read-more ", 10) ||
+                       !strncmp(screen_command.line, "browse-history ", 15)) {
+                const bool browse = screen_command.line[0] == 'b';
+                char *id = screen_command.line + (browse ? 15 : 10);
+                char *argument = strchr(id, ' ');
+                if (argument) *argument++ = '\0';
                 if (!showing_history || strcmp(id, session) || waiting_for || capture_active ||
-                    studio_transcript_pending || pairing_active() || !board_wifi_full_history_available() ||
-                    !request_audio("read-more", NULL, NULL, 0, true, NULL)) {
-                    board_screen_message_result(id, NULL);
+                    studio_transcript_pending || pairing_active() || !argument ||
+                    !(browse ? board_wifi_history_browse_available() : board_wifi_full_history_available()) ||
+                    !request_audio(browse ? "browse-history" : "read-more", argument, NULL, 0, true, NULL)) {
+                    if (browse) board_screen_history_result(id, NULL);
+                    else board_screen_message_result(id, NULL);
                 }
             } else {
                 command(screen_command.line);

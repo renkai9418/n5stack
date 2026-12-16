@@ -72,6 +72,7 @@ void board_screen_pairing(const char *code);
 void board_screen_request(const char *action, bool wifi, bool quiet, const char *session);
 void board_screen_navigate(const char *session);
 void board_screen_message_result(const char *session, const cJSON *messages);
+void board_screen_history_result(const char *session, const cJSON *page);
 void board_screen_record(const cJSON *record);
 void board_screen_studio_result(const studio_result_t *result);
 unsigned board_screen_app_import_session(void);

@@ -494,10 +494,13 @@ static cJSON *relay_request(const char *path, const void *body, size_t size, con
         return NULL;
     }
     uint8_t random[16];
-    char id[33], endpoint[128];
+    char id[33], endpoint[241];
     esp_fill_random(random, sizeof(random));
     sodium_bin2hex(id, sizeof(id), random, sizeof(random));
-    snprintf(endpoint, sizeof(endpoint), "/v1%s", path);
+    if (snprintf(endpoint, sizeof(endpoint), "/v1%s", path) >= (int)sizeof(endpoint)) {
+        strlcpy(result->error, "Invalid relay path", sizeof(result->error));
+        return NULL;
+    }
     cJSON *request = cJSON_CreateObject();
     cJSON_AddStringToObject(request, "id", id);
     cJSON_AddStringToObject(request, "path", endpoint);

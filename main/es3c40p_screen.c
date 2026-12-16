@@ -231,6 +231,9 @@ static char visible_session_id[33];
 static char reading_id[128];
 static char *reading_text;
 static unsigned reading_page;
+static bool reading_history, history_waiting, reading_truncated;
+static const char *reading_author;
+static char history_next[171];
 static char unconfirmed_session_id[33];
 static char cached_chat_id[33];
 static char cached_chat_title[363];
@@ -2299,8 +2302,28 @@ static void change_message_page(lv_event_t *event)
     show_shell(SHELL_MESSAGE);
 }
 
+static void browse_history(lv_event_t *event)
+{
+    if (history_waiting || reading_id[0] || recording_active || transcription_pending || visible_view != VIEW_HISTORY) return;
+    const char *cursor = shell_page == SHELL_MESSAGE ? history_next : "start";
+    if (!cursor[0]) return;
+    char command[sizeof(visible_session_id) + sizeof(history_next) + sizeof("browse-history ")];
+    snprintf(command, sizeof(command), "browse-history %s %s", visible_session_id, cursor);
+    if (!post(command)) {
+        show_toast("请稍等", "请稍后重试。", WARN_SOFT);
+        return;
+    }
+    history_waiting = true;
+    show_toast("正在加载原文", NULL, SOFT);
+}
+
 static void render_message_page(lv_obj_t *content)
 {
+    if (reading_history && history_next[0]) {
+        lv_obj_t *older = shell_button(content, tr("更早消息"), PANEL);
+        lv_obj_add_event_cb(older, browse_history, LV_EVENT_CLICKED, NULL);
+    }
+    if (reading_author) label(content, tr(reading_author), &font_small, DIM);
     const size_t length = strlen(reading_text);
     const size_t start = message_boundary(reading_text, length, reading_page * MESSAGE_PAGE_BYTES);
     const size_t end = message_boundary(reading_text, length, (reading_page + 1) * MESSAGE_PAGE_BYTES);
@@ -2322,6 +2345,9 @@ static void render_message_page(lv_obj_t *content)
     page[end - start] = 0;
     lv_obj_t *body_text = label(content, page, &font_body, INK);
     label_width(body_text, LV_LABEL_LONG_WRAP);
+    if (reading_truncated && end == length) {
+        label_width(label(content, tr("其余内容请在工作站查看"), &font_small, DIM), LV_LABEL_LONG_WRAP);
+    }
 }
 
 static void show_shell(shell_page_t page)
@@ -2332,6 +2358,9 @@ static void show_shell(shell_page_t page)
     if (page != SHELL_MESSAGE) {
         free(reading_text);
         reading_text = NULL;
+        reading_history = reading_truncated = history_waiting = false;
+        reading_author = NULL;
+        history_next[0] = 0;
     }
     if (page != SHELL_AGENT) reading_id[0] = 0;
     const bool entering_agent = shell_page != SHELL_AGENT && page == SHELL_AGENT;
@@ -2408,7 +2437,8 @@ static void show_shell(shell_page_t page)
     const char *kind = field(opened, "kind");
     const bool named_app = opened && (!strcmp(kind, "reader") || !strcmp(kind, "tile-stack") ||
         !strcmp(kind, "merge-2048") || !strcmp(kind, "sd-text") || !strcmp(kind, "sd-images"));
-    shell_header(named_app ? studio_text(opened, "title") : tr(pages[page].title),
+    const char *title = page == SHELL_MESSAGE && reading_history ? "会话历史" : pages[page].title;
+    shell_header(named_app ? studio_text(opened, "title") : tr(title),
         page == SHELL_STUDIO_RUN ? studio_run_parent : pages[page].parent);
     lv_obj_t *content = column(shell, 7);
     lv_obj_set_style_pad_top(content, 8, 0);
@@ -3691,16 +3721,42 @@ static bool chat_spans_fit(const chat_markdown_t *rich)
 
 static void read_more(lv_event_t *event)
 {
-    if (reading_id[0] || recording_active || transcription_pending || shell_page != SHELL_AGENT) return;
+    if (reading_id[0] || history_waiting || recording_active || transcription_pending || shell_page != SHELL_AGENT) return;
     const char *id = lv_event_get_user_data(event);
-    char command[sizeof(visible_session_id) + sizeof("read-more ")];
-    snprintf(command, sizeof(command), "read-more %s", visible_session_id);
+    char command[sizeof(visible_session_id) + sizeof(reading_id) + sizeof("read-more ")];
+    snprintf(command, sizeof(command), "read-more %s %s", visible_session_id, id);
     if (!post(command)) {
         show_toast("请稍等", "请稍后重试。", WARN_SOFT);
         return;
     }
     strlcpy(reading_id, id, sizeof(reading_id));
     show_toast("正在加载原文", NULL, SOFT);
+}
+
+void board_screen_history_result(const char *session, const cJSON *page)
+{
+    if (!state_label || !lvgl_port_lock(0)) return;
+    if (history_waiting && visible_view == VIEW_HISTORY && !strcmp(session, visible_session_id) &&
+        (shell_page == SHELL_AGENT || (shell_page == SHELL_MESSAGE && reading_history))) {
+        history_waiting = false;
+        const cJSON *message = cJSON_GetObjectItemCaseSensitive(page, "message");
+        const char *text = cJSON_IsObject(message) ? field(message, "text") : tr("本页没有对话消息");
+        char *copy = cJSON_IsObject(page) ? strdup(text) : NULL;
+        if (copy && !recording_active && !transcription_pending) {
+            free(reading_text);
+            reading_text = copy;
+            reading_page = 0;
+            reading_history = true;
+            reading_author = cJSON_IsObject(message) ? (!strcmp(field(message, "role"), "assistant") ? "Codex" : "你") : NULL;
+            reading_truncated = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(message, "truncated"));
+            strlcpy(history_next, field(page, "next"), sizeof(history_next));
+            show_shell(SHELL_MESSAGE);
+        } else {
+            free(copy);
+            show_toast("同步失败", "请稍后重试。", WARN_SOFT);
+        }
+    }
+    lvgl_port_unlock();
 }
 
 void board_screen_message_result(const char *session, const cJSON *messages)
@@ -3832,6 +3888,10 @@ static void draw_items(const cJSON *records, bool chat, int32_t scroll, bool fol
     if (!chat) {
         render_home(records);
     } else if (records) {
+        if (board_wifi_history_browse_available() && cJSON_GetArraySize(records) > 0) {
+            lv_obj_t *browse = shell_button(items, tr("会话历史"), PANEL);
+            lv_obj_add_event_cb(browse, browse_history, LV_EVENT_CLICKED, NULL);
+        }
         const cJSON *record;
         cJSON_ArrayForEach(record, records) add_message(record);
     }
@@ -4458,6 +4518,7 @@ void board_screen_status(const char *status, const char *detail)
         set_turn_status("就绪", GOOD);
     } else if (!strcmp(status, "link-timeout")) {
         reading_id[0] = 0;
+        history_waiting = false;
         workstation_reachable = false;
         if (pending_view == VIEW_HISTORY && pending_matches_view() && turn_access == SESSION_RECHECK) {
             set_session_access(SESSION_RECHECK);
