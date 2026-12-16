@@ -108,10 +108,13 @@ static bool waiting_mutation;
 static bool waiting_wifi;
 static bool waiting_wifi_send;
 static bool waiting_usb_send;
+static bool waiting_usb_receipt;
 static bool waiting_stop;
 static bool waiting_choice;
 static bool waiting_wifi_poll;
 static const char *deferred_wifi_command;
+static unsigned deferred_stop_ticket;
+static int64_t deferred_stop_us;
 static char deferred_wifi_session[SESSION_ID_LENGTH + 6];
 #define CHOICE_COMMAND_CAPACITY (BOARD_ANSWER_MAX_BYTES + 34)
 static char deferred_wifi_choice[CHOICE_COMMAND_CAPACITY];
@@ -140,6 +143,7 @@ static bool online_pairing;
 static void clear_workstation(void);
 static void send_unconfirmed(uint32_t seq, const char *request_id);
 static void monitor_session(const char *origin);
+static void resolve_delivery(send_outcome_t outcome);
 
 static void release_audio(void)
 {
@@ -315,6 +319,9 @@ static bool request_audio(const char *action, const char *text, uint8_t *pcm, si
     if (board_wifi_unpaired()) return false;
     waiting_wifi_send = waiting_wifi && !strcmp(action, "send");
     waiting_usb_send = !waiting_wifi && !strcmp(action, "send");
+    waiting_usb_receipt = !waiting_wifi && !strcmp(action, "receipt") && receipt_seq && receipt_request[0] &&
+        !strcmp(session, receipt_session) && (!text || !strcmp(text, receipt_request));
+    if (waiting_usb_receipt) text = receipt_request;
     if (waiting_wifi && !board_wifi_submit(id, action, session, text, pcm, bytes, stream)) {
         if (!quiet) {
             status("wifi-unavailable", board_wifi_online() ? "Wi-Fi request busy" : "Wi-Fi offline");
@@ -351,6 +358,11 @@ static bool request_audio(const char *action, const char *text, uint8_t *pcm, si
     cJSON *frame = cJSON_CreateObject();
     cJSON_AddStringToObject(frame, "type", "request");
     cJSON_AddNumberToObject(frame, "seq", id);
+#if CONFIG_MAGEAI_DISPLAY_BOARD
+    // Legacy bridges infer the target from the newest history. Use a separate
+    // action so an older bridge cannot silently cancel a replacement turn.
+    if (waiting_stop) action = "cancel-turn";
+#endif
     cJSON_AddStringToObject(frame, "action", action);
     if (session[0]) {
         cJSON_AddStringToObject(frame, "session", session);
@@ -427,6 +439,28 @@ static void navigate(const char *id)
         last_poll = xTaskGetTickCount();
         request_audio(action, NULL, NULL, 0, true, NULL);
     }
+}
+
+static void screen_stop(unsigned ticket, int64_t tapped_us)
+{
+    if ((waiting_for && waiting_stop) || (deferred_wifi_command && !strcmp(deferred_wifi_command, "cancel"))) return;
+    char turn[SESSION_TURN_CAPACITY];
+    unsigned current = board_screen_stop_target(session, turn, sizeof(turn));
+    if (showing_history && current && (!ticket || (ticket == current &&
+        board_screen_is_awake() && board_screen_agent_visible())) &&
+        !capture_active && !studio_transcript_pending && !deferred_wifi_command &&
+        !deferred_wifi_session[0] && !deferred_wifi_choice[0] && esp_timer_get_time() - tapped_us < 10000000) {
+        if (waiting_for && waiting_wifi_poll) {
+            deferred_wifi_command = "cancel";
+            deferred_stop_ticket = current;
+            deferred_stop_us = tapped_us;
+            status("stop-pending", NULL);
+            return;
+        }
+        if (!waiting_for && request("cancel", turn)) return;
+    }
+    status("stop-skipped", NULL);
+    monitor_session(session);
 }
 
 // The touch path uses a local ticket. Legacy serial replies can only supply
@@ -701,6 +735,10 @@ static void command(const char *line)
         return;
     }
     if (board_wifi_unpaired() && (!strcmp(line, "record-start") || !strcmp(line, "record-start-answer"))) {
+        return;
+    }
+    if (!strcmp(line, "local-draft")) {
+        if (!showing_history && session[0] && draft[0]) navigate(session);
         return;
     }
     if (!strncmp(line, "ui-", 3) && board_screen_command(line)) return;
@@ -1026,15 +1064,10 @@ static void command(const char *line)
         status("discarded", NULL);
     } else if (strcmp(line, "cancel") == 0) {
 #if CONFIG_MAGEAI_DISPLAY_BOARD
-        if (waiting_for && waiting_wifi && (waiting_wifi_poll || waiting_wifi_send)) {
-            if (!deferred_wifi_command && !capture_active && !studio_transcript_pending) {
-                deferred_wifi_command = "cancel";
-                status("stop-pending", NULL);
-            }
-            return;
-        }
-#endif
+        screen_stop(0, esp_timer_get_time());
+#else
         request("cancel", NULL);
+#endif
     } else if (strcmp(line, "receipt") == 0) {
         request("receipt", NULL);
     } else if (strncmp(line, "receipt ", 8) == 0) {
@@ -1051,10 +1084,15 @@ static void command(const char *line)
         }
         release_audio();
         waiting_transcript = false;
-        clear_receipt();
+        if (waiting_usb_send) {
+            waiting_usb_send = false;
+            send_unconfirmed(waiting_for, "");
+        }
+        waiting_stop = false;
+#else
+        memset(draft, 0, sizeof(draft));
 #endif
         waiting_for = 0;
-        memset(draft, 0, sizeof(draft));
         status("link-reset", "Use receipt or history to check any unconfirmed send.");
     } else {
         status("unknown-command", NULL);
@@ -1100,7 +1138,17 @@ static void usb_receipt(const cJSON *data)
     const char *state = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(data, "state"));
     const char *id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(data, "requestId"));
     if (!state || !operation_id_valid(id)) return;
-    if (!strcmp(state, "accepted")) {
+    if (waiting_usb_receipt) {
+        if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(data, "recorded")) &&
+            !strcmp(waiting_session, receipt_session)) {
+            resolve_delivery(send_outcome(receipt_request, id, state));
+        }
+        return;
+    }
+    const cJSON *recorded = cJSON_GetObjectItemCaseSensitive(data, "recorded");
+    if (!strcmp(state, "unknown") || (recorded && !cJSON_IsTrue(recorded))) {
+        send_unconfirmed(waiting_for, id);
+    } else if (!strcmp(state, "accepted")) {
         memset(draft, 0, sizeof(draft));
         board_screen_status("submitted", NULL);
     } else if (!strcmp(state, "failed")) {
@@ -1119,7 +1167,13 @@ static void finish_usb_request(const char *detail)
         else if (detail && !strcmp(detail, "send-rejected")) status("send-rejected", NULL);
         else send_unconfirmed(waiting_for, "");
     }
-    if (waiting_stop && detail && !strcmp(detail, "no-active-turn")) status("turn-ended", NULL);
+    if (waiting_stop) {
+        if (session_refresh_required(detail)) status("session-refresh-required", detail);
+        else if (detail && !strcmp(detail, "no-active-turn")) status("turn-ended", NULL);
+        else if (detail && !strcmp(detail, "turn-changed")) status("stop-skipped", NULL);
+        else if (!detail || strcmp(detail, "ok")) status("stop-rejected", "停止回执待核对。");
+        waiting_stop = false;
+    }
     if (waiting_mutation) monitor_session(waiting_session);
 }
 #endif
@@ -1228,7 +1282,7 @@ static void process_line(const char *line)
                 status("no-transcript", "No speech recognized");
             }
         } else {
-            if (waiting_usb_send && cJSON_IsString(kind) && !strcmp(kind->valuestring, "receipt")) {
+            if ((waiting_usb_send || waiting_usb_receipt) && cJSON_IsString(kind) && !strcmp(kind->valuestring, "receipt")) {
                 usb_receipt(data);
             }
             if (cJSON_IsString(kind) && !strcmp(kind->valuestring, "turn") && showing_history &&
@@ -1369,11 +1423,11 @@ static void monitor_session(const char *origin)
 static void clear_workstation(void)
 {
     workstation_cleared = board_wifi_unpaired();
-    if (waiting_wifi_send) board_wifi_close_send(waiting_for, NULL);
+    if (waiting_wifi_send || waiting_stop) board_wifi_close_send(waiting_for, NULL);
     if (waiting_choice) board_wifi_cancel_choice(waiting_for);
     waiting_for = 0;
     clear_receipt();
-    waiting_wifi = waiting_wifi_poll = waiting_wifi_send = waiting_usb_send = waiting_view = false;
+    waiting_wifi = waiting_wifi_poll = waiting_wifi_send = waiting_usb_send = waiting_usb_receipt = waiting_view = false;
     waiting_transcript = waiting_mutation = waiting_stop = waiting_choice = false;
     monitor_history = showing_history = false;
     deferred_wifi_command = NULL;
@@ -1429,6 +1483,19 @@ static void handle_wifi_result(wifi_result_t result)
         cJSON_Delete(result.data);
         return;
     }
+    if (deferred_wifi_command && !strcmp(deferred_wifi_command, "confirm")) {
+        const cJSON *turn = cJSON_GetObjectItemCaseSensitive(result.data, "turn");
+        const char *state = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(turn, "state"));
+        if (!result.data || (!strcmp(result.action, "history") &&
+            (session_access(state) != SESSION_WRITABLE || session_turn_active(state)))) {
+            deferred_wifi_command = NULL;
+            status("send-rejected", NULL);
+        }
+    }
+    if (!result.data && !strcmp(result.error, "session-unavailable") &&
+        (!strcmp(result.action, "read-more") || !strcmp(result.action, "browse-history") || checking)) {
+        board_screen_status("session-unavailable", waiting_session);
+    }
     if (!strcmp(result.action, "read-more")) {
         board_screen_message_result(waiting_session, cJSON_GetObjectItemCaseSensitive(result.data, "messages"));
     }
@@ -1464,7 +1531,10 @@ static void handle_wifi_result(wifi_result_t result)
         status("session-refresh-required", result.error);
     }
     if (!strcmp(result.action, "cancel")) {
-        if (result.data && !strcmp(delivery_state, "cancelled")) {
+        board_wifi_close_send(result.seq, NULL);
+        if (!result.delivery_unknown && !strcmp(result.error, "turn-changed")) {
+            status("stop-skipped", NULL);
+        } else if (result.data && !strcmp(delivery_state, "cancelled")) {
             status("stopped", NULL);
         } else if (!result.delivery_unknown && !strcmp(result.error, "no-active-turn")) {
             status("turn-ended", NULL);
@@ -1558,7 +1628,18 @@ static void expire_request(void)
         status("send-rejected", NULL);
     }
     if (waiting_transcript) status("transcription-error", "转写超时，请重新录音。");
-    if (waiting_stop) status("stop-rejected", "停止回执待核对。");
+    if (waiting_stop) {
+        if (waiting_wifi) board_wifi_close_send(expired, NULL);
+        status("stop-rejected", "停止回执待核对。");
+        monitor_session(waiting_session);
+    }
+    if (deferred_wifi_command && !strcmp(deferred_wifi_command, "cancel")) {
+        deferred_wifi_command = NULL;
+        status("stop-skipped", NULL);
+    } else if (deferred_wifi_command && !strcmp(deferred_wifi_command, "confirm")) {
+        deferred_wifi_command = NULL;
+        status("send-rejected", NULL);
+    }
     if (waiting_choice || deferred_wifi_choice[0]) {
         deferred_wifi_choice[0] = 0;
         status(waiting_choice && !choice_cancelled ? "choice-unconfirmed" : "choice-rejected", NULL);
@@ -1566,6 +1647,16 @@ static void expire_request(void)
     }
     waiting_wifi = waiting_wifi_poll = waiting_wifi_send = false;
     waiting_transcript = waiting_stop = waiting_choice = false;
+}
+
+static void poll_receipt(TickType_t now)
+{
+    if (showing_history && receipt_request[0] && !strcmp(session, receipt_session) &&
+        !waiting_for && !capture_active && !studio_transcript_pending && !pairing_active() && receipt_checks < 4 &&
+        now - last_receipt_check >= pdMS_TO_TICKS(5000)) {
+        last_receipt_check = now;
+        if (request_audio("receipt", receipt_request, NULL, 0, true, NULL)) ++receipt_checks;
+    }
 }
 
 static void poll_wifi(void)
@@ -1595,6 +1686,8 @@ static void poll_wifi(void)
         last_poll = xTaskGetTickCount();
         request_audio(next, NULL, NULL, 0, true, NULL);
     }
+    if (!board_wifi_configured() && !board_wifi_unpaired() &&
+        board_screen_is_awake() && board_screen_agent_visible()) poll_receipt(xTaskGetTickCount());
     // USB-only boards also need fresh turn state after sending and stopping.
     if (monitor_history && !board_wifi_configured() && !board_wifi_unpaired() && showing_history &&
         !waiting_for && !capture_active && !studio_transcript_pending && !pairing_active() &&
@@ -1633,11 +1726,9 @@ static void poll_wifi(void)
     if (!waiting_for && deferred_wifi_command) {
         const char *next = deferred_wifi_command;
         deferred_wifi_command = NULL;
-        command(next);
-        if (!waiting_for) {
-            if (!strcmp(next, "confirm") && draft[0]) status("send-rejected", NULL);
-            if (!strcmp(next, "cancel")) status("stop-rejected", "未能发送停止请求。");
-        }
+        if (!strcmp(next, "cancel")) screen_stop(deferred_stop_ticket, deferred_stop_us);
+        else command(next);
+        if (!waiting_for && !strcmp(next, "confirm") && draft[0]) status("send-rejected", NULL);
     }
     if (!waiting_for && deferred_wifi_choice[0]) {
         char next[sizeof(deferred_wifi_choice)];
@@ -1657,12 +1748,7 @@ static void poll_wifi(void)
     }
     if (!board_screen_agent_visible()) return;
 #endif
-    if (online && showing_history && receipt_request[0] && !strcmp(session, receipt_session) &&
-        !waiting_for && !capture_active && !pairing_active() && receipt_checks < 4 &&
-        now - last_receipt_check >= pdMS_TO_TICKS(5000)) {
-        last_receipt_check = now;
-        if (request_audio("receipt", receipt_request, NULL, 0, true, NULL)) ++receipt_checks;
-    }
+    if (online && board_wifi_configured()) poll_receipt(now);
     if (monitor_history && now - monitor_started >= pdMS_TO_TICKS(90000)) {
         monitor_history = false;
     }
@@ -2014,6 +2100,9 @@ void app_main(void)
             }
             if (!strcmp(screen_command.line, "agent-refresh")) {
                 board_screen_status("agent-refresh", refresh_agent_list());
+            } else if (!strncmp(screen_command.line, "stop ", 5)) {
+                const unsigned ticket = strtoul(screen_command.line + 5, NULL, 10);
+                if (ticket) screen_stop(ticket, screen_command.at_us);
             } else if (!strncmp(screen_command.line, "choice ", 7)) {
                 screen_choice(screen_command.line + 7, screen_command.at_us);
             } else if (!strncmp(screen_command.line, "retry-session ", 14)) {

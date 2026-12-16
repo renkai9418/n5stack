@@ -19,6 +19,10 @@ static char draft[1024], event[64], submitted[1024];
 static bool answer_recording, studio_transcript_pending, discard_studio_transcript, studio_voice_only;
 static bool showing_history = true, capture_active, waiting_wifi_poll, waiting_for;
 static const char *deferred_wifi_command;
+static bool waiting_stop, waiting_wifi, waiting_usb_send, waiting_transcript;
+static unsigned receipt_seq;
+#define release_audio() ((void)0)
+#define send_unconfirmed(seq, id) (receipt_seq = (seq))
 static int sends;
 static void status(const char *name, const char *detail)
 {
@@ -71,6 +75,11 @@ int main(void)
     capture_active = false;
     confirm();
     assert(sends == 1 && !strcmp(submitted, "replacement") && !strcmp(draft, submitted));
+    waiting_for = waiting_usb_send = true;
+    reset_link();
+    assert(!waiting_for && !waiting_usb_send && receipt_seq && !strcmp(draft, submitted));
+    reset_link();
+    assert(receipt_seq && !strcmp(draft, submitted));
     cJSON_Delete(studio_metrics);
-    puts("PASS Agent Link failed/cancelled re-record, answer isolation and explicit send");
+    puts("PASS Agent Link failed/cancelled re-record, answer isolation, explicit send and USB reset");
 }

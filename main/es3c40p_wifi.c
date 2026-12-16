@@ -48,7 +48,7 @@ typedef struct {
     char action[16];
     char session[33];
     char text[DRAFT_LIMIT];
-    int64_t choice_deadline_us;
+    int64_t dispatch_deadline_us;
     uint8_t *pcm;
     size_t bytes;
     board_voice_stream_t *stream;
@@ -86,7 +86,7 @@ static atomic_uint choice_seq;
 
 static struct {
     char session[33];
-    char turn[513];
+    char turn[SESSION_TURN_CAPACITY];
     double fence;
     int64_t server_ms;
     int64_t received_us;
@@ -324,14 +324,26 @@ esp_err_t board_http_read_response(esp_http_client_handle_t client, char *respon
     return ESP_OK;
 }
 
+// /history?browse= accepts a 170-byte cursor in addition to the session path.
+#define WORKSTATION_URL_CAPACITY 288
+
+static bool workstation_url(char url[WORKSTATION_URL_CAPACITY], const char *path)
+{
+    const int n = snprintf(url, WORKSTATION_URL_CAPACITY, "https://%s:%u/v1%s", settings.address, settings.port, path);
+    return n > 0 && n < WORKSTATION_URL_CAPACITY;
+}
+
 static cJSON *call(const char *path, const void *body, size_t size, const char *content_type,
     bool mutation, wifi_result_t *result)
 {
     if (board_relay_configured()) {
         return board_relay_call(path, body, size, content_type, mutation, result, NULL);
     }
-    char url[190];
-    snprintf(url, sizeof(url), "https://%s:%u/v1%s", settings.address, settings.port, path);
+    char url[WORKSTATION_URL_CAPACITY];
+    if (!workstation_url(url, path)) {
+        strlcpy(result->error, "Invalid workstation path", sizeof(result->error));
+        return NULL;
+    }
     char *incoming = heap_caps_malloc(HTTP_RESPONSE_LIMIT, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!incoming) {
         snprintf(result->error, sizeof(result->error), "Out of memory");
@@ -393,11 +405,9 @@ static bool remember_session_context(const char *session, const cJSON *snapshot)
         !cJSON_IsNumber(time) || time->valuedouble < 1e12 || time->valuedouble >= 1e13) {
         return false;
     }
-    const char *turn_id = field(turn, "turnId");
+    const char *turn_id = session_stop_target(field(turn, "state"), field(turn, "turnId"));
     strlcpy(session_context.session, session, sizeof(session_context.session));
-    strlcpy(session_context.turn,
-        turn_id && strlen(turn_id) < sizeof(session_context.turn) ? turn_id : "",
-        sizeof(session_context.turn));
+    strlcpy(session_context.turn, turn_id, sizeof(session_context.turn));
     session_context.fence = fence->valuedouble;
     session_context.server_ms = (int64_t)time->valuedouble;
     session_context.received_us = esp_timer_get_time();
@@ -429,28 +439,28 @@ static cJSON *history(const char *session, wifi_result_t *result)
     return snapshot;
 }
 
-static bool session_context_ready(const char *session, bool need_turn)
+static bool session_context_ready(const char *session)
 {
     return session_context.session[0] && !strcmp(session, session_context.session) &&
-        esp_timer_get_time() - session_context.received_us < SESSION_CONTEXT_MAX_AGE_US &&
-        (!need_turn || session_context.turn[0]);
+        esp_timer_get_time() - session_context.received_us < SESSION_CONTEXT_MAX_AGE_US;
 }
 
-static bool ensure_session_context(const char *session, bool need_turn, wifi_result_t *result)
+static bool ensure_session_context(const char *session, const char *stop_turn, wifi_result_t *result)
 {
-    if (session_context_ready(session, need_turn)) return true;
+    if (!stop_turn && session_context_ready(session)) return true;
+    // A newer snapshot can invalidate a stop, but must never retarget it.
     cJSON *snapshot = history(session, result);
     if (!snapshot) return false;
     const char *state = field(cJSON_GetObjectItemCaseSensitive(snapshot, "turn"), "state");
-    const bool ready = session_context_ready(session, need_turn);
-    if (!ready) {
-        const char *error = session_denied(state) ? state :
-            need_turn && session_context_ready(session, false) && !session_turn_active(state) ?
-            "no-active-turn" : "Session unavailable";
-        strlcpy(result->error, error, sizeof(result->error));
-    }
+    const char *id = field(cJSON_GetObjectItemCaseSensitive(snapshot, "session"), "id");
+    const char *error = NULL;
+    if (!session_context_ready(session)) error = session_denied(state) ? state : "Session unavailable";
+    else if (stop_turn && !session_turn_active(state)) error = "no-active-turn";
+    else if (stop_turn && (!id || strcmp(id, session) || !stop_turn[0] ||
+                           strcmp(stop_turn, session_context.turn))) error = "turn-changed";
+    if (error) strlcpy(result->error, error, sizeof(result->error));
     cJSON_Delete(snapshot);
-    return ready;
+    return !error;
 }
 
 static cJSON *call_mutation(const char *path, const char *body, wifi_result_t *result)
@@ -466,7 +476,7 @@ static cJSON *call_mutation(const char *path, const char *body, wifi_result_t *r
 static cJSON *mutate(const wifi_job_t *job, wifi_result_t *result)
 {
     const bool is_send = !strcmp(job->action, "send");
-    if (!ensure_session_context(job->session, !is_send, result)) return NULL;
+    if (!ensure_session_context(job->session, is_send ? NULL : job->text, result)) return NULL;
     const int64_t server_ms = session_context.server_ms +
         (esp_timer_get_time() - session_context.received_us) / 1000;
     if (server_ms < 1000000000000LL || server_ms >= 10000000000000LL) {
@@ -480,22 +490,23 @@ static cJSON *mutate(const wifi_job_t *job, wifi_result_t *result)
     cJSON *payload = cJSON_CreateObject();
     const bool complete = payload && cJSON_AddStringToObject(payload, "requestId", id) &&
         cJSON_AddNumberToObject(payload, "fence", session_context.fence) &&
-        cJSON_AddStringToObject(payload, is_send ? "text" : "turnId", is_send ? job->text : session_context.turn);
+        cJSON_AddStringToObject(payload, is_send ? "text" : "turnId", job->text);
     char *body = complete ? cJSON_PrintUnformatted(payload) : NULL;
     cJSON_Delete(payload);
     if (!body) {
         snprintf(result->error, sizeof(result->error), "Out of memory");
         return NULL;
     }
+    const bool expired = !is_send && esp_timer_get_time() >= job->dispatch_deadline_us;
+    portENTER_CRITICAL(&send_lock);
+    const bool dispatch = !expired && send_publish(&send_gate, job->seq, id);
+    portEXIT_CRITICAL(&send_lock);
+    if (!dispatch) {
+        cJSON_free(body);
+        strlcpy(result->error, is_send ? "Send expired" : "turn-changed", sizeof(result->error));
+        return NULL;
+    }
     if (is_send) {
-        portENTER_CRITICAL(&send_lock);
-        const bool dispatch = send_publish(&send_gate, job->seq, id);
-        portEXIT_CRITICAL(&send_lock);
-        if (!dispatch) {
-            cJSON_free(body);
-            strlcpy(result->error, "Send expired", sizeof(result->error));
-            return NULL;
-        }
         strcpy(previous_session, job->session);
         strcpy(previous_request, id);
         strcpy(result->request_id, id);
@@ -540,7 +551,7 @@ static cJSON *submit_choice_job(const wifi_job_t *job, wifi_result_t *result)
     // A timeout that wins this exchange prevents a late POST. Once sent,
     // /choice has no requestId receipt API, so never replay it on refresh.
     unsigned seq = job->seq;
-    if (esp_timer_get_time() >= job->choice_deadline_us ||
+    if (esp_timer_get_time() >= job->dispatch_deadline_us ||
         !atomic_compare_exchange_strong(&choice_seq, &seq, 0)) {
         cJSON_free(payload);
         strlcpy(result->error, "choice-expired", sizeof(result->error));
@@ -562,6 +573,46 @@ static cJSON *submit_choice_job(const wifi_job_t *job, wifi_result_t *result)
     return reply;
 }
 
+static bool valid_history_key(const char *key, size_t limit)
+{
+    const size_t length = strlen(key);
+    return length && length <= limit &&
+        strspn(key, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == length;
+}
+
+// Older workstations omit session metadata on read-only pages. When supplied
+// it must match the request. Never turn a truncated cursor into another GET.
+static cJSON *read_history_page(const wifi_job_t *job, const char *path, bool browse, wifi_result_t *result)
+{
+    cJSON *page = call(path, NULL, 0, NULL, false, result);
+    if (!page) {
+        if (session_denied(result->error)) {
+            session_context.session[0] = 0;
+            choice_forget(&choices);
+        }
+        return NULL;
+    }
+    const cJSON *meta = cJSON_GetObjectItemCaseSensitive(page, "session");
+    const char *id = field(meta, "id");
+    const char *session_id = field(page, "sessionId");
+    bool valid = (!meta || (id && !strcmp(id, job->session))) &&
+        (!cJSON_HasObjectItem(page, "sessionId") || (session_id && !strcmp(session_id, job->session)));
+    if (browse) {
+        const cJSON *message = cJSON_GetObjectItemCaseSensitive(page, "message");
+        const cJSON *next = cJSON_GetObjectItemCaseSensitive(page, "next");
+        const char *role = field(message, "role");
+        const char *cursor = cJSON_GetStringValue(next);
+        valid = valid && (cJSON_IsNull(message) || (field(message, "text") && role &&
+            (!strcmp(role, "user") || !strcmp(role, "assistant")))) &&
+            (!next || cJSON_IsNull(next) || (cursor && (!*cursor ||
+                (valid_history_key(cursor, 170) && strcmp(cursor, job->text)))));
+    }
+    if (valid) return page;
+    cJSON_Delete(page);
+    strlcpy(result->error, "Invalid workstation reply", sizeof(result->error));
+    return NULL;
+}
+
 static cJSON *process_job(const wifi_job_t *job, wifi_result_t *result)
 {
     if (board_wifi_unpaired()) {
@@ -573,7 +624,13 @@ static cJSON *process_job(const wifi_job_t *job, wifi_result_t *result)
         return NULL;
     }
     if (!strcmp(job->action, "list")) {
-        return call("/sessions?view=workbench", NULL, 0, NULL, false, result);
+        cJSON *list = call("/sessions?view=workbench", NULL, 0, NULL, false, result);
+        if (list && !cJSON_IsArray(cJSON_GetObjectItemCaseSensitive(list, "sessions"))) {
+            cJSON_Delete(list);
+            strlcpy(result->error, "Invalid workstation reply", sizeof(result->error));
+            return NULL;
+        }
+        return list;
     }
     if (!strcmp(job->action, "ping")) {
         return call("/device", NULL, 0, NULL, false, result);
@@ -586,14 +643,12 @@ static cJSON *process_job(const wifi_job_t *job, wifi_result_t *result)
     }
     char path[240];
     if (!strcmp(job->action, "browse-history")) {
-        const size_t length = strlen(job->text);
-        if (!board_wifi_history_browse_available() || !length || length > 170 || strspn(job->text,
-            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != length) {
+        if (!board_wifi_history_browse_available() || !valid_history_key(job->text, 170)) {
             strlcpy(result->error, "Invalid history cursor", sizeof(result->error));
             return NULL;
         }
         snprintf(path, sizeof(path), "/sessions/%s/history?browse=%s", job->session, job->text);
-        return call(path, NULL, 0, NULL, false, result);
+        return read_history_page(job, path, true, result);
     }
     if (!strcmp(job->action, "read-more")) {
         if (!board_wifi_full_history_available()) {
@@ -603,9 +658,7 @@ static cJSON *process_job(const wifi_job_t *job, wifi_result_t *result)
         // The full history does not include serverTime. It must never replace
         // the compact snapshot used to authorize session operations.
         if (board_relay_configured()) {
-            const size_t length = strlen(job->text);
-            if (!length || length > 127 || strspn(job->text,
-                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != length) {
+            if (!valid_history_key(job->text, 127)) {
                 strlcpy(result->error, "Invalid message ID", sizeof(result->error));
                 return NULL;
             }
@@ -613,14 +666,7 @@ static cJSON *process_job(const wifi_job_t *job, wifi_result_t *result)
         } else {
             snprintf(path, sizeof(path), "/sessions/%s/history", job->session);
         }
-        cJSON *history_data = call(path, NULL, 0, NULL, false, result);
-        const char *id = field(cJSON_GetObjectItemCaseSensitive(history_data, "session"), "id");
-        if (id && strcmp(id, job->session)) {
-            cJSON_Delete(history_data);
-            strlcpy(result->error, "Invalid workstation reply", sizeof(result->error));
-            return NULL;
-        }
-        return history_data;
+        return read_history_page(job, path, false, result);
     }
     if (!strcmp(job->action, "choice")) return submit_choice_job(job, result);
     if (!strcmp(job->action, "transcribe")) {
@@ -1060,11 +1106,10 @@ bool board_wifi_submit(uint32_t seq, const char *action, const char *session, co
     job->stream = stream;
     if (stream) board_voice_stream_retain(stream);
     const bool choosing = !strcmp(action, "choice");
-    if (choosing) {
-        job->choice_deadline_us = esp_timer_get_time() + 15000000;
-        atomic_store(&choice_seq, seq);
-    }
-    const bool sending = !strcmp(action, "send");
+    const bool stopping = !strcmp(action, "cancel");
+    if (choosing || stopping) job->dispatch_deadline_us = esp_timer_get_time() + 15000000;
+    if (choosing) atomic_store(&choice_seq, seq);
+    const bool sending = stopping || !strcmp(action, "send");
     if (sending) {
         portENTER_CRITICAL(&send_lock);
         send_gate = (send_gate_t){.seq = seq};

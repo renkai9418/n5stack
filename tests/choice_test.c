@@ -2,6 +2,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include "agent_link_choice.h"
+#include "agent_link_session.h"
 #include "workstation_send.h"
 
 #define BOARD_ANSWER_MAX_BYTES 768
@@ -10,7 +11,7 @@
     "[{\"label\":\"批准一次\"},{\"label\":\"拒绝\"},{\"label\":\"取消请求\"}]}"
 #define ASK "{\"id\":\"" ID "\",\"question\":\"QA\",\"allowText\":true,\"options\":[{\"label\":\"A\"}]}"
 
-typedef struct { unsigned seq; const char *session, *text; int64_t choice_deadline_us; } wifi_job_t;
+typedef struct { unsigned seq; const char *session, *text; int64_t dispatch_deadline_us; } wifi_job_t;
 typedef struct { char error[96]; bool delivery_unknown; } wifi_result_t;
 static choice_guard_t choices;
 static atomic_uint choice_seq;
@@ -31,9 +32,25 @@ static bool connected = true;
 #define board_screen_agent_visible() true
 #define board_wifi_configured() true
 #define board_wifi_online() connected
-static int requests;
+static int requests, stops;
+static char session[] = "abc";
+static unsigned ticket = 1, deferred_stop_ticket;
+static int64_t deferred_stop_us;
+static unsigned board_screen_stop_target(const char *id, char *out, size_t capacity)
+{
+    assert(!strcmp(id, session) && capacity >= 5);
+    strcpy(out, "turn");
+    return ticket;
+}
 static bool request(const char *action, const char *text)
 {
+    if (!strcmp(action, "cancel")) {
+        assert(!strcmp(text, "turn"));
+        ++stops;
+        waiting_stop = true;
+        waiting_for = 1;
+        return true;
+    }
     assert(!strcmp(action, "choice") && !strcmp(text, "00000001:a"));
     ++requests;
     waiting_choice = true;
@@ -91,6 +108,28 @@ static wifi_job_t start(bool ask)
 int main(void)
 {
     wifi_result_t result = {0};
+    waiting_for = 17;
+    waiting_wifi_poll = true;
+    screen_stop(ticket, now);
+    assert(!stops && !strcmp(deferred_wifi_command, "cancel"));
+    deferred_wifi_command = NULL;
+    ++ticket;
+    waiting_for = 0;
+    screen_stop(deferred_stop_ticket, deferred_stop_us);
+    assert(!stops && !strcmp(last, "stop-skipped"));
+    now = 10000000;
+    screen_stop(ticket, 0);
+    assert(!stops);
+    screen_stop(ticket, now);
+    screen_stop(ticket, now);
+    assert(stops == 1);
+    expire_request();
+    assert(!waiting_stop);
+    waiting_for = 16;
+    deferred_wifi_command = "confirm";
+    expire_request();
+    assert(!deferred_wifi_command && !strcmp(last, "send-rejected"));
+    now = 0;
     waiting_for = 17;
     waiting_wifi_poll = true;
     screen_choice("00000001:a", 0);
@@ -169,5 +208,5 @@ int main(void)
         assert(!!choices.shown == (i == 3) && posts == 1);
     }
     choice_forget(&choices);
-    puts("PASS choice preflight, stale, expiry, duplicate, timeout, receipt and serial guards");
+    puts("PASS stop ticket, deferred confirm timeout, choice preflight, stale, expiry, duplicate, receipt and serial guards");
 }

@@ -76,6 +76,73 @@ class USBBridgeTest(unittest.TestCase):
             workstation.handle(dict(action="send", session=self.session, text="QA"))
         self.assertEqual(workstation.call.call_count, 2)
 
+    def test_lookup_failure_does_not_reject_the_send(self):
+        for failure in (TimeoutError(), RuntimeError("busy"), RuntimeError("session-unavailable")):
+            with self.subTest(error=str(failure)), patch("builtins.print"):
+                w = usb_bridge.Workstation(1, "test")
+                w.call = Mock(side_effect=[{"fence": 7}, TimeoutError(), failure])
+                port, stopped = Mock(), Mock()
+                stopped.is_set.side_effect = [False, False, True]
+                port.read_until.side_effect = [
+                    usb_bridge.encode_frame(4, "request", action="send", session=self.session, text="QA"),
+                    usb_bridge.encode_frame(4, "device-data")]
+                frames = []
+                usb_bridge.service_board(port, frames.append, w, stopped)
+                data, reply = (json.loads(f[len(usb_bridge.PREFIX):]) for f in frames)
+                self.assertEqual(data["data"], dict(kind="receipt", state="unknown", recorded=False,
+                                                    requestId=w.last_send[self.session]))
+                self.assertEqual(reply["type"], "reply")
+                self.assertEqual(w.call.call_count, 3)
+                self.assertTrue(w.call.call_args.args[0].endswith("/receipt?requestId=" + w.last_send[self.session]))
+
+    def test_usb_stop_requires_same_turn(self):
+        current = {"state": "running", "turnId": "A"}
+        history = {"fence": 7, "turn": current}
+        for action in ("cancel-turn", "cancel"):
+            for turn in ({"state": "running", "turnId": "B"}, {"state": "cancelling", "turnId": "A"},
+                         {"state": "completed", "turnId": "A"}, {"state": "running"}, None):
+                with self.subTest(action=action, turn=turn):
+                    w = usb_bridge.Workstation(1, "test")
+                    w.call = Mock(side_effect=[history, {"turn": turn, "fence": 7}])
+                    row, = usb_bridge.board_records(w.handle(dict(session=self.session, action="history")))
+                    self.assertEqual(row["turnId"], "A")
+                    frame = dict(action=action, session=self.session)
+                    if action == "cancel-turn":
+                        frame["text"] = row["turnId"]
+                    with self.assertRaisesRegex(RuntimeError, "turn-changed|no-active-turn"):
+                        w.handle(frame)
+                    self.assertEqual(w.call.call_count, 2)
+                    for call in w.call.call_args_list:
+                        self.assertEqual(call.args, (f"/{self.session}/history",))
+
+    def test_usb_stop_once_and_timeout(self):
+        history = {"fence": 8, "turn": {"state": "running", "turnId": "A"}}
+        frame = dict(action="cancel-turn", session=self.session, text="A")
+        w = usb_bridge.Workstation(1, "test")
+        w.call = Mock(side_effect=[history, history, {"state": "cancelling"}, history, history])
+        w.handle(dict(action="history", session=self.session))
+        self.assertEqual(w.handle(frame)["state"], "cancelling")
+        self.assertEqual(w.call.call_args.args[1]["turnId"], "A")
+        with self.assertRaisesRegex(RuntimeError, "turn-changed"):
+            w.handle(frame)
+        self.assertEqual(w.call.call_count, 3)
+        w.handle(dict(action="history", session=self.session))
+        with patch("usb_bridge.time.monotonic", side_effect=[0, 15]), self.assertRaisesRegex(RuntimeError, "turn-changed"):
+            w.handle(frame)
+        self.assertEqual(w.call.call_count, 5)
+
+    def test_usb_revoked_and_unreachable_are_distinct(self):
+        for status, error, reason in ((401, "unauthorized", "workstation-unpaired"), (503, "busy", "busy"),
+                                      (404, "session-unavailable", "session-unavailable")):
+            with self.subTest(status=status), patch("usb_bridge.http.client.HTTPConnection") as connection:
+                response = connection.return_value.getresponse.return_value
+                response.status = status
+                response.read.return_value = json.dumps({"error": error}).encode()
+                w = usb_bridge.Workstation(1, "test")
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    w.handle(dict(action="send", session=self.session, text="test"))
+                self.assertEqual(connection.return_value.request.call_count, 1)
+
     def test_busy_history_never_posts(self):
         workstation = usb_bridge.Workstation(1, "test")
         workstation.call = Mock(return_value={"fence": None, "turn": {"state": "busy"}})

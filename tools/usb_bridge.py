@@ -25,11 +25,26 @@ AUDIO_MAX_BYTES = 16_000 * 2 * 8
 OPERATION_ID = re.compile(r"[0-9]{13}-[0-9a-f]{32}")
 
 
+def stop_target(turn):
+    if isinstance(turn, dict) and turn.get("state") in ("running", "waiting-on-workstation", "waiting-for-input"):
+        value = turn.get("turnId")
+        if isinstance(value, str) and "\0" not in value and 0 < len(value.encode("utf-8")) <= 512:
+            return value
+    return None
+
+
+class SendUnconfirmed(RuntimeError):
+    def __init__(self, request_id):
+        super().__init__("send-unconfirmed")
+        self.request_id = request_id
+
+
 class Workstation:
     def __init__(self, port, token):
         self.port = port
         self.headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
         self.last_send = {}
+        self.last_turn = {}
 
     def call(self, path, body=None, *, prefix="/v1/sessions"):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=35)
@@ -42,6 +57,10 @@ class Workstation:
             )
             response = connection.getresponse()
             data = json.loads(response.read(2 * 1024 * 1024))
+            if not isinstance(data, dict):
+                raise ValueError("invalid-workstation-reply")
+            if response.status == 401 and data.get("error") == "unauthorized":
+                raise RuntimeError("workstation-unpaired")
             if response.status >= 400:
                 raise RuntimeError(str(data.get("error", f"HTTP {response.status}")))
             return data
@@ -60,36 +79,62 @@ class Workstation:
         action = frame.get("action")
         session = frame.get("session")
         if action == "list":
-            return self.call("?view=workbench")
+            listing = self.call("?view=workbench")
+            if not isinstance(listing.get("sessions"), list):
+                raise RuntimeError("invalid-workstation-reply")
+            self.last_turn.clear()
+            return listing
         if not isinstance(session, str) or not SESSION_ID.fullmatch(session):
             raise ValueError("invalid-session")
         if action == "history":
-            return self.call(f"/{session}/history")
+            self.last_turn.pop(session, None)
+            history = self.call(f"/{session}/history")
+            if "session" in history and (not isinstance(history["session"], dict) or history["session"].get("id") != session):
+                raise RuntimeError("invalid-workstation-reply")
+            target = stop_target(history.get("turn"))
+            if target:
+                self.last_turn[session] = target
+            return history
         if action == "receipt":
             request_id = frame.get("text") or self.last_send.get(session, "")
             if not isinstance(request_id, str) or not OPERATION_ID.fullmatch(request_id):
                 raise ValueError("Supply a request ID with receipt <request-id>.")
             return self.call(f"/{session}/receipt?" + urlencode({"requestId": request_id}))
-        if action not in ("send", "cancel"):
+        if action not in ("send", "cancel", "cancel-turn"):
             raise ValueError("unsupported-action")
+        # Legacy console commands carry no ID. Bind those to the last history
+        # delivered to this board, never to a turn discovered by preflight.
+        previous = self.last_turn.pop(session, None)
+        if action != "send":
+            expected = frame.get("text", previous if action == "cancel" else None)
+            if not previous or expected != previous:
+                raise RuntimeError("turn-changed")
+        started = time.monotonic()
         try:
             history = self.call(f"/{session}/history")
         except (OSError, http.client.HTTPException, RuntimeError, ValueError) as error:
             # No POST has been attempted. A failed preflight cannot lose a receipt.
-            if action == "send" and str(error) not in ("busy", "session-unavailable", "read-only", "read-only-history"):
+            if action == "send" and str(error) not in (
+                "busy", "session-unavailable", "read-only", "read-only-history", "workstation-unpaired"
+            ):
                 raise RuntimeError("send-rejected") from error
             raise
+        meta = history.get("session")
+        if meta is not None and (not isinstance(meta, dict) or meta.get("id") != session):
+            raise RuntimeError("turn-changed" if action != "send" else "send-rejected")
+        turn = history.get("turn")
+        state = turn.get("state") if isinstance(turn, dict) else None
         fence = history.get("fence")
-        if type(fence) is not int:
-            state = history.get("turn", {}).get("state")
+        if type(fence) is not int or not 0 <= fence < 2**53:
             raise RuntimeError(state if state in ("busy", "read-only", "read-only-history") else "session-not-writable")
         request_id = f"{time.time_ns() // 1_000_000}-{uuid.uuid4().hex}"
         body = {"fence": fence, "requestId": request_id}
-        if action == "cancel":
-            turn_id = history["turn"].get("turnId")
-            if not turn_id:
+        if action != "send":
+            if state in ("idle", "completed", "cancelled", "failed"):
                 raise RuntimeError("no-active-turn")
-            return self.call(f"/{session}/cancel", {**body, "turnId": turn_id})
+            if stop_target(turn) != expected or time.monotonic() - started >= 15:
+                raise RuntimeError("turn-changed")
+            return self.call(f"/{session}/cancel", {**body, "turnId": expected})
         text = frame.get("text")
         if not isinstance(text, str) or not text.strip() or len(text.encode("utf-8")) >= 1024:
             raise ValueError("invalid-draft")
@@ -98,15 +143,23 @@ class Workstation:
         try:
             result = self.call(f"/{session}/send", {**body, "text": text})
         except (OSError, http.client.HTTPException, RuntimeError, ValueError) as error:
-            if isinstance(error, RuntimeError) and str(error) in ("busy", "stale-workstation", "session-unavailable",
-                                                                 "read-only", "read-only-history"):
+            if isinstance(error, RuntimeError) and str(error) in (
+                "busy", "stale-workstation", "session-unavailable", "read-only", "read-only-history", "workstation-unpaired"
+            ):
                 raise
             # The POST may have reached Relay. Never replay it to recover a lost response.
-            result = self.call(f"/{session}/receipt?" + urlencode({"requestId": request_id}))
+            try:
+                result = self.call(f"/{session}/receipt?" + urlencode({"requestId": request_id}))
+            except (OSError, http.client.HTTPException, RuntimeError, ValueError) as lookup_error:
+                if str(lookup_error) == "workstation-unpaired":
+                    raise
+                # A failed lookup says nothing about delivery of the earlier POST.
+                raise SendUnconfirmed(request_id) from lookup_error
             if result.get("recorded") is not True:
-                raise RuntimeError("send-unconfirmed") from error
-        if result.get("requestId") != request_id:
-            raise RuntimeError("send-unconfirmed")
+                raise SendUnconfirmed(request_id) from error
+        if (result.get("requestId") != request_id or result.get("state") not in ("accepted", "failed")
+                or result.get("recorded", True) is not True):
+            raise SendUnconfirmed(request_id)
         return result
 
 
@@ -151,7 +204,11 @@ def board_records(result):
         }
     if "turn" in result:
         turn = result["turn"]
-        yield {"kind": "turn", "state": turn["state"], "reason": (turn.get("reason") or "")[:160]}
+        record = {"kind": "turn", "state": turn["state"], "reason": (turn.get("reason") or "")[:160]}
+        target = stop_target(turn)
+        if target and len(encode_frame(0xFFFFFFFF, "data", data={**record, "turnId": target})) <= BOARD_LINE_BYTES:
+            record["turnId"] = target
+        yield record
     for message in result.get("messages", [])[-12:]:
         yield message_record(message)
     if "transcript" in result:
@@ -243,6 +300,8 @@ def service_board(port, send, workstation, stopped):
             continue
         try:
             result = workstation.handle(frame)
+        except SendUnconfirmed as error:
+            result = {"requestId": error.request_id, "state": "unknown", "recorded": False}
         except (OSError, http.client.HTTPException, RuntimeError, ValueError) as error:
             detail = str(error)[:180]
             if frame.get("action") == "send" and detail in ("invalid-draft", "session-not-writable"):

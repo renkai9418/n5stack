@@ -18,7 +18,24 @@ static cJSON *visible_choice;
 static bool choice_pending, recording_active, transcription_pending;
 static bool wifi_online = true, screen_awake = true;
 static session_access_t turn_access = SESSION_WRITABLE;
-enum { SHELL_AGENT, SHELL_HOME, VIEW_HISTORY };
+enum { SHELL_AGENT, SHELL_HOME, SHELL_MESSAGE, VIEW_HISTORY, VIEW_SESSIONS };
+static char stop_turn[SESSION_TURN_CAPACITY], visible_session_id[33], cached_chat_id[33], cached_chat_title[64];
+static unsigned stop_ticket, pressed_stop_ticket;
+static bool stop_pending, turn_active, waiting_history, send_pending, history_waiting;
+static bool cached_chat_active, cached_chat_title_is_placeholder, chat_title_is_placeholder;
+static session_access_t cached_chat_access;
+static cJSON *chat_cache, *home_cache, *visible_items;
+static char displayed_turn[48], displayed_reason[160], reading_id[128];
+static lv_obj_t *state_label, *chat_title;
+#define lvgl_port_lock(x) true
+#define lvgl_port_unlock() ((void)0)
+#define show_composer() ((void)0)
+#define draw_items(...) ((void)0)
+#define dismiss_toast() ((void)0)
+#define show_shell(page) (shell_page = (page))
+#define set_session_access(access) (turn_access = (access))
+#define set_turn_status(text, color) lv_label_set_text(state_label, (text))
+#define show_unconfirmed_delivery() false
 static int shell_page = SHELL_AGENT, visible_view = VIEW_HISTORY;
 static int64_t now;
 static int posts;
@@ -69,6 +86,53 @@ static void flush(lv_display_t *display, const lv_area_t *area, uint8_t *bytes)
     lv_display_flush_ready(display);
 }
 
+static void test_stop_and_revoke(void)
+{
+    chat_title = lv_label_create(chat_state);
+    state_label = lv_label_create(chat_state);
+    lv_obj_t *button = lv_button_create(chat_state);
+    lv_obj_add_event_cb(button, on_stop, LV_EVENT_ALL, NULL);
+    strcpy(visible_session_id, "a");
+    turn_active = true;
+    set_stop_turn("old");
+    char turn[SESSION_TURN_CAPACITY];
+    assert(!board_screen_stop_target("b", turn, sizeof(turn)));
+    assert(board_screen_stop_target("a", turn, sizeof(turn)) == 1 && !strcmp(turn, "old"));
+    lv_obj_send_event(button, LV_EVENT_PRESSED, NULL);
+    set_stop_turn("new");
+    lv_obj_send_event(button, LV_EVENT_CLICKED, NULL);
+    assert(!posts);
+    lv_obj_send_event(button, LV_EVENT_PRESSED, NULL);
+    lv_obj_send_event(button, LV_EVENT_CLICKED, NULL);
+    lv_obj_send_event(button, LV_EVENT_PRESSED, NULL);
+    lv_obj_send_event(button, LV_EVENT_CLICKED, NULL);
+    assert(posts == 1 && !strcmp(posted, "stop 2"));
+    posts = 0;
+    home_cache = cJSON_Parse("[{\"kind\":\"session\",\"id\":\"a\"},{\"kind\":\"session\",\"id\":\"b\"}]");
+    visible_items = cJSON_CreateArray();
+    shell_page = SHELL_MESSAGE;
+    history_waiting = true;
+    session_unavailable("b");
+    assert(visible_items && shell_page == SHELL_MESSAGE && listed_session(home_cache, "a"));
+    assert(!listed_session(home_cache, "b"));
+    session_unavailable("a");
+    assert(!visible_items && !history_waiting && shell_page == SHELL_AGENT && !stop_pending && !turn_active);
+    assert(!board_screen_stop_target("a", turn, sizeof(turn)) && turn_access == SESSION_READ_ONLY);
+    assert(!cJSON_GetArraySize(home_cache));
+    cJSON_Delete(home_cache);
+    home_cache = NULL;
+    visible_view = VIEW_SESSIONS;
+    strcpy(cached_chat_id, "a");
+    chat_cache = cJSON_CreateArray();
+    session_unavailable("a");
+    assert(!chat_cache && !cached_chat_id[0]);
+    visible_view = VIEW_HISTORY;
+    turn_access = SESSION_WRITABLE;
+    lv_obj_delete(button);
+    lv_obj_delete(chat_title);
+    lv_obj_delete(state_label);
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
@@ -81,6 +145,7 @@ int main(int argc, char **argv)
     chat_state = lv_obj_create(lv_screen_active());
     choice_expand = lv_label_create(chat_state);
     setup();
+    test_stop_and_revoke();
     show("Allow forever", "approval");
     assert(!choice_entry && lv_obj_get_child_count(choice_panel) == 1);
     assert(!strcmp(lv_label_get_text(lv_obj_get_child(choice_panel, 0)), tr("请在工作站处理此请求。")));
@@ -149,5 +214,5 @@ int main(int argc, char **argv)
     finish();
     choice_forget(&guard);
     lv_deinit();
-    printf("PASS LVGL %dx%d language %s, approval and answer controls\n", SCREEN_W, SCREEN_H, argv[1]);
+    printf("PASS LVGL %dx%d language %s, approval, answers, stop and revocation\n", SCREEN_W, SCREEN_H, argv[1]);
 }

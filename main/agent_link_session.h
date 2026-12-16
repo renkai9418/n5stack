@@ -13,6 +13,14 @@ static inline bool session_turn_active(const char *state)
         !strcmp(state, "waiting-on-workstation") || !strcmp(state, "waiting-for-input"));
 }
 
+#define SESSION_TURN_CAPACITY 513
+
+static inline const char *session_stop_target(const char *state, const char *turn)
+{
+    return session_turn_active(state) && strcmp(state, "cancelling") && turn &&
+        strlen(turn) < SESSION_TURN_CAPACITY ? turn : "";
+}
+
 static inline session_access_t session_access(const char *state)
 {
     if (!state) return SESSION_RECHECK;

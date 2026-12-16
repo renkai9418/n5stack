@@ -67,14 +67,32 @@ def main():
             for params in runs:
                 subprocess.run([out / name, *params], check=True)
 
+        test("session", section((MAIN / "es3c40p_wifi.h").read_text(), "#define BOARD_ANSWER_MAX_BYTES",
+                                "esp_err_t board_wifi_init(")
+             + section(wifi, "#define DRAFT_LIMIT", "static bool configured;")
+             + section(wifi, "static struct {\n    char session[33];", "static bool copy_field(")
+             + section(wifi, "#define WORKSTATION_URL_CAPACITY", "static cJSON *call(")
+             + "static cJSON *call(const char *, const void *, size_t, const char *, bool, wifi_result_t *);\n"
+             + section(wifi, "static bool remember_session_context(", "static void network_task("))
+        test("usb_receipt", function(app, "static void clear_receipt(void)")
+             + function(app, "static void send_unconfirmed(uint32_t seq, const char *request_id)\n{")
+             + function(app, "static void resolve_delivery(send_outcome_t outcome)\n{")
+             + function(app, "static void usb_receipt(")
+             + function(app, "static void finish_usb_request(")
+             + function(app, "static void poll_receipt("))
         test("choice", function(wifi, "bool board_wifi_cancel_choice(")
              + function(wifi, "static cJSON *submit_choice_job(")
+             + function(app, "static void screen_stop(")
              + function(app, "static void screen_choice(")
              + function(app, "static void expire_request("))
         test("agent_voice", section(studio, "typedef enum", "esp_err_t board_studio_init")
              + "static studio_result_t slot;\n#define board_studio_take_result(r) (*(r) = slot, true)\n"
              + section(app, "static int64_t studio_record_released;", "static bool waiting_transcript;")
              + function(app, "static void speech_metrics(") + function(app, "static void poll_studio(")
+             + "static void reset_link(void) {\n"
+             + section(app.split('} else if (strcmp(line, "link-reset") == 0) {')[1],
+                       "#if CONFIG_MAGEAI_DISPLAY_BOARD", "    } else {\n        status(\"unknown-command\"")
+             + "}\n"
              + "static void confirm(void) {\n"
              + section(app.split('} else if (strcmp(line, "confirm") == 0) {')[1],
                        "#if CONFIG_MAGEAI_DISPLAY_BOARD", "#if CONFIG_MAGEAI_DISPLAY_BOARD\n#if CONFIG_MAGEAI_OTA_UPDATES")
@@ -93,11 +111,13 @@ def main():
                         + section(screen, "enum {\n    PAPER =", "typedef enum {\n    SHELL_HOME")
                         + section(screen, "static lv_obj_t *plain(", "static void draw_qr(")
                         + section(screen, "static lv_obj_t *column(", "static void show_composer(")
+                        + section(screen, "static void set_stop_turn(", "static void on_action(")
                         + function(screen, "static lv_obj_t *control(")
                         + function(screen, "static lv_obj_t *shell_button(")
                         + function(screen, "static const char *field(const cJSON *record, const char *name)\n{")
                         + function(screen, "static lv_obj_t *home_label(")
                         + section(screen, "static bool is_approval_choice(", "static void add_agent_quota(")
+                        + section(screen, "static cJSON *listed_session(", "static void finish_view(")
                         + "static void setup(void) {\n"
                         + section(screen, "    font_small = mageai_cjk_11;", "    font_chat_bold =")
                         + "    lv_obj_t *screen = lv_screen_active();\n"
