@@ -61,6 +61,7 @@ esp_err_t board_wifi_device_connect(const char *ssid, const char *password);
 bool board_wifi_submit(uint32_t seq, const char *action, const char *session,
     const char *text, uint8_t *pcm, size_t bytes, board_voice_stream_t *stream);
 bool board_wifi_take_result(wifi_result_t *result);
+bool board_wifi_cancel_choice(unsigned seq);
 bool board_wifi_close_send(uint32_t seq, char request_id[REQUEST_ID_CAPACITY]);
 esp_err_t board_http_read_response(esp_http_client_handle_t client, char *response, size_t capacity,
     size_t *response_length, int *status_code);

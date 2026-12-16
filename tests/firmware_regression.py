@@ -1,0 +1,115 @@
+"""Compile the current firmware handlers against deterministic host transports."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+
+ROOT = Path(__file__).resolve().parents[1]
+MAIN = ROOT / "main"
+TESTS = ROOT / "tests"
+
+
+def section(source, start, end):
+    i = source.index(start)
+    return source[i:source.index(end, i + len(start))]
+
+
+def function(source, signature):
+    return section(source, signature, "\n}") + "\n}\n"
+
+
+def build_lvgl(out):
+    src = ROOT / "managed_components/lvgl__lvgl"
+    units = sorted((src / "src").rglob("*.c"))
+    if not units:
+        raise SystemExit("请先准备 ESP-IDF 项目依赖 managed_components/lvgl__lvgl。")
+    (out / "lv_conf.h").write_bytes((TESTS / "host/lv_conf.h").read_bytes())
+
+    def compile_unit(item):
+        index, unit = item
+        obj = out / f"lv{index}.o"
+        subprocess.run([os.getenv("CC", "cc"), "-std=gnu11", "-DLV_CONF_INCLUDE_SIMPLE",
+                        "-I", out, "-I", src, "-c", unit, "-o", obj], check=True)
+        return obj
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        subprocess.run(["ar", "rcs", out / "liblvgl.a", *pool.map(compile_unit, enumerate(units))], check=True)
+    return out
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cjson", type=Path, default=Path(os.getenv("IDF_PATH", "")) / "components/json/cJSON")
+    parser.add_argument("--ui", action="store_true", help="Build host LVGL and run both screens in three languages")
+    parser.add_argument("--lvgl", type=Path, help="Reuse host liblvgl.a and lv_conf.h from this directory")
+    parser.add_argument("--sanitize", action="store_true")
+    args = parser.parse_args()
+    wifi, audio, app, screen = ((MAIN / name).read_text() for name in
+                              ("es3c40p_wifi.c", "es3c40p_audio.c", "mageai.c", "es3c40p_screen.c"))
+    studio = (MAIN / "mageai_studio.h").read_text()
+    with TemporaryDirectory() as tmp:
+        out = Path(tmp)
+        cc = [os.environ.get("CC", "cc"), "-std=gnu11", "-Wno-deprecated-declarations",
+              "-I", MAIN, "-I", out, "-I", args.cjson]
+        if not (args.cjson / "cJSON.c").is_file():
+            raise SystemExit("请设置 IDF_PATH 或用 --cjson 指定 cJSON 源码目录。")
+        if args.sanitize:
+            cc += ["-fsanitize=address,undefined"]
+
+        def test(name, handler, extra=(), runs=((),)):
+            # Some Linux host C libraries lack the IDF/BSD strlcpy function.
+            shim = '#define strlcpy(dst,src,n) snprintf((dst),(n),"%s",(src))\n'
+            (out / (name + ".inc")).write_text(shim + handler)
+            subprocess.run([*cc, TESTS / (name + "_test.c"), args.cjson / "cJSON.c",
+                            *extra, "-o", out / name], check=True)
+            for params in runs:
+                subprocess.run([out / name, *params], check=True)
+
+        test("choice", function(wifi, "bool board_wifi_cancel_choice(")
+             + function(wifi, "static cJSON *submit_choice_job(")
+             + function(app, "static void screen_choice(")
+             + function(app, "static void expire_request("))
+        test("agent_voice", section(studio, "typedef enum", "esp_err_t board_studio_init")
+             + "static studio_result_t slot;\n#define board_studio_take_result(r) (*(r) = slot, true)\n"
+             + section(app, "static int64_t studio_record_released;", "static bool waiting_transcript;")
+             + function(app, "static void speech_metrics(") + function(app, "static void poll_studio(")
+             + "static void confirm(void) {\n"
+             + section(app.split('} else if (strcmp(line, "confirm") == 0) {')[1],
+                       "#if CONFIG_MAGEAI_DISPLAY_BOARD", "#if CONFIG_MAGEAI_DISPLAY_BOARD\n#if CONFIG_MAGEAI_OTA_UPDATES")
+             + "}\n")
+        test("note_upload", section(studio, "typedef enum", "esp_err_t board_studio_init")
+             + section(audio, "#define NOTE_SEGMENT_BYTES", "#if CONFIG_MAGEAI_YIXING_Y2")
+             + section(audio, "board_voice_stream_t *board_voice_stream_create(", "esp_err_t board_mic_init(")
+             + function(audio, "static esp_err_t record_streams(")
+             + section(app, "static bool note_active;", "static int64_t studio_record_released;")
+             + function(app, "static bool submit_note_segment(")
+             + section(app, "static void abort_note(", "static void handle_recording(")
+             + section(app, "static void handle_recording(", "    if (result.streamed)") + "}\n")
+        if args.ui or args.lvgl:
+            lvgl = args.lvgl or build_lvgl(out)
+            handlers = (section(screen, "static lv_obj_t *choice_panel;", "static lv_obj_t *wifi_setup_panel;")
+                        + section(screen, "enum {\n    PAPER =", "typedef enum {\n    SHELL_HOME")
+                        + section(screen, "static lv_obj_t *plain(", "static void draw_qr(")
+                        + section(screen, "static lv_obj_t *column(", "static void show_composer(")
+                        + function(screen, "static lv_obj_t *control(")
+                        + function(screen, "static lv_obj_t *shell_button(")
+                        + function(screen, "static const char *field(const cJSON *record, const char *name)\n{")
+                        + function(screen, "static lv_obj_t *home_label(")
+                        + section(screen, "static bool is_approval_choice(", "static void add_agent_quota(")
+                        + "static void setup(void) {\n"
+                        + section(screen, "    font_small = mageai_cjk_11;", "    font_chat_bold =")
+                        + "    lv_obj_t *screen = lv_screen_active();\n"
+                        + section(screen, "    choice_overlay = plain(screen);", "    visible_view = VIEW_SESSIONS;")
+                        + "}\n")
+            for y2 in (0, 1):
+                test("choice_ui", handlers, [
+                    "-I", lvgl, "-I", ROOT / "managed_components/lvgl__lvgl", "-DLV_CONF_INCLUDE_SIMPLE",
+                    f"-DCONFIG_MAGEAI_YIXING_Y2={y2}", MAIN / "es3c40p_strings.c",
+                    *sorted((MAIN / "fonts").glob("*.c")), lvgl / "liblvgl.a", "-lm",
+                ], [(str(lang),) for lang in range(3)])
+
+
+if __name__ == "__main__":
+    main()

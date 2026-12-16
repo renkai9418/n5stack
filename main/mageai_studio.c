@@ -29,6 +29,7 @@
 typedef struct {
     studio_job_kind_t kind;
     unsigned before;
+    unsigned note_job;
     char slug[33];
     board_voice_stream_t *stream;
 } studio_job_t;
@@ -102,7 +103,8 @@ static bool stream_audio(esp_http_client_handle_t client, board_voice_stream_t *
         const bool finished = atomic_load(&stream->finished);
         const unsigned available = atomic_load(&stream->published);
         if (finished && (!stream->complete || stream->samples < 4000)) {
-            strlcpy(result->error, "recording-too-short", sizeof(result->error));
+            strlcpy(result->error, !stream->complete && result->kind == STUDIO_NOTE ?
+                "recording-error" : "recording-too-short", sizeof(result->error));
             return false;
         }
         size_t length = 0;
@@ -309,7 +311,10 @@ static void studio_task(void *arg)
             cJSON_Delete(result.data);
             continue;
         }
-        if (job.stream && !result.data) atomic_store(&job.stream->cancelled, true);
+        // A note's immutable packets still belong to the buffer on failure.
+        // Cancelling its producer here would truncate the recording mid-segment.
+        result.note_job = job.note_job;
+        if (job.kind == STUDIO_VOICE && !result.data) atomic_store(&job.stream->cancelled, true);
         const TickType_t timeout = job.stream ? portMAX_DELAY : pdMS_TO_TICKS(300);
         board_voice_stream_release(job.stream);
         if (xQueueSend(results, &result, timeout) != pdTRUE) cJSON_Delete(result.data);
@@ -350,10 +355,10 @@ bool board_studio_transcribe(board_voice_stream_t *stream)
     return false;
 }
 
-bool board_studio_transcribe_note(board_voice_stream_t *stream)
+bool board_studio_transcribe_note(board_voice_stream_t *stream, unsigned job_id)
 {
     if (!board_studio_voice_configured() || !board_wifi_online()) return false;
-    const studio_job_t job = {.kind = STUDIO_NOTE, .stream = stream};
+    const studio_job_t job = {.kind = STUDIO_NOTE, .stream = stream, .note_job = job_id};
     board_voice_stream_retain(stream);
     if (xQueueSendToBack(jobs, &job, 0) == pdTRUE) return true;
     board_voice_stream_release(stream);

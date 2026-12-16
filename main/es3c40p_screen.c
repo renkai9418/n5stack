@@ -7,6 +7,7 @@
 #include <time.h>
 
 #include "agent_link_session.h"
+#include "agent_link_choice.h"
 #include "chat_markdown.h"
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
@@ -80,6 +81,8 @@ static const struct { uint16_t seconds; const char *name; } idle_choices[] = {
     {30, "30 秒"}, {60, "1 分钟"}, {120, "2 分钟"}, {300, "5 分钟"}, {0, "保持亮屏"},
 };
 
+static void close_approval_confirmation(lv_event_t *event);
+
 static void set_screen_awake(bool awake)
 {
     if (awake && !screen_powered) return;
@@ -88,6 +91,7 @@ static void set_screen_awake(bool awake)
     lv_timer_t *refresh = lv_display_get_refr_timer(display_handle);
     if (!awake) {
         if (gpio_set_level(BACKLIGHT_PIN, 0) != ESP_OK) return;
+        close_approval_confirmation(NULL);
         lv_timer_pause(refresh);
     }
     const esp_err_t err = esp_lcd_panel_disp_on_off(lcd_panel, awake);
@@ -196,7 +200,8 @@ static lv_obj_t *choice_voice_button;
 static bool choice_collapsed;
 static char answer_recording_choice[25];
 static lv_obj_t *approval_confirmation;
-static char approval_confirmation_command[34];
+static char approval_ticket[CHOICE_TICKET_BYTES];
+static int64_t approval_opened_us;
 static lv_obj_t *wifi_setup_panel;
 static lv_obj_t *wifi_password;
 static lv_obj_t *wifi_device_feedback;
@@ -379,6 +384,7 @@ static cJSON *app_import_package;
 static note_book_t notes;
 static lv_obj_t *note_switch_button;
 static bool studio_note_recording, studio_note_finalizing;
+static bool note_buffering, note_buffer_full;
 #if CONFIG_MAGEAI_ES3C40P
 static bool note_sd_busy;
 #endif
@@ -459,6 +465,9 @@ static void refresh_studio_voice(void)
             notes.selected + 1, notes.count);
     }
     const char *message = draft->interrupted ? "录音中断，已转写的文字仍可查看" :
+        note_buffer_full ? "缓存已满，录音已停止。正在处理余下录音。" :
+        note_buffering && studio_note_finalizing ? "录音已停止，等待补传。" :
+        note_buffering ? "录音中，音频暂存，等待补传。" :
         studio_note_recording ? "录音转写中" : !board_studio_voice_configured() && !active && !has_text ?
         "请先绑定工作站" : !active && full ? "草稿已满，请先处理一条。" :
         !active && has_text ? "临时草稿，重启后清除" : NULL;
@@ -3294,6 +3303,7 @@ static void sync_choice_sheet(void)
     lv_obj_set_flag(choice_expand, LV_OBJ_FLAG_HIDDEN, !waiting || !choice_collapsed);
     lv_obj_set_flag(chat_state, LV_OBJ_FLAG_CLICKABLE, waiting && choice_collapsed);
     if (!waiting || choice_collapsed) {
+        close_approval_confirmation(NULL);
         lv_anim_delete(choice_sheet, choice_sheet_move);
         lv_obj_add_flag(choice_overlay, LV_OBJ_FLAG_HIDDEN);
         return;
@@ -3353,6 +3363,36 @@ static void toggle_choice_keyboard(lv_event_t *event)
     edit_choice_answer(event);
 }
 
+static bool choice_ready(void)
+{
+    return wifi_online && screen_awake && shell_page == SHELL_AGENT && visible_view == VIEW_HISTORY &&
+        turn_access == SESSION_WRITABLE && !choice_pending && !choice_collapsed &&
+        !recording_active && !transcription_pending &&
+        strlen(field(visible_choice, CHOICE_TICKET)) == CHOICE_TICKET_BYTES - 1;
+}
+
+static void submit_choice(const char *answer)
+{
+    if (!choice_ready()) return;
+    char command[BOARD_ANSWER_MAX_BYTES + 34];
+    snprintf(command, sizeof(command), "choice %s:%s", field(visible_choice, CHOICE_TICKET), answer);
+    if (!post(command)) {
+        show_toast("选择未提交", "请稍后重试。", WARN_SOFT);
+        return;
+    }
+    // Lock before the next input event, not when the main task drains its queue.
+    choice_pending = true;
+    lv_obj_add_flag(choice_keyboard, LV_OBJ_FLAG_HIDDEN);
+    sync_choice_sheet();
+}
+
+static void select_choice(lv_event_t *event)
+{
+    const char *answer = lv_event_get_user_data(event);
+    if (approval_confirmation || (is_approval_choice(visible_choice) && answer[0] == '0')) return;
+    submit_choice(answer);
+}
+
 static void send_choice_answer(lv_event_t *event)
 {
     (void)event;
@@ -3362,9 +3402,9 @@ static void send_choice_answer(lv_event_t *event)
         show_toast("请输入简短回答", NULL, WARN_SOFT);
         return;
     }
-    char command[BOARD_ANSWER_MAX_BYTES + 34];
-    snprintf(command, sizeof(command), "choice %.24s:t%s", field(visible_choice, "id"), text);
-    if (post(command)) lv_obj_add_flag(choice_keyboard, LV_OBJ_FLAG_HIDDEN);
+    char answer[BOARD_ANSWER_MAX_BYTES + 2];
+    snprintf(answer, sizeof(answer), "t%s", text);
+    submit_choice(answer);
 }
 
 static void record_choice_answer(lv_event_t *event)
@@ -3390,23 +3430,31 @@ static void close_approval_confirmation(lv_event_t *event)
     if (approval_confirmation) {
         lv_obj_delete(approval_confirmation);
         approval_confirmation = NULL;
-        approval_confirmation_command[0] = '\0';
+        approval_ticket[0] = '\0';
     }
 }
 
 static void confirm_approval(lv_event_t *event)
 {
     (void)event;
-    if (approval_confirmation && !choice_pending && is_approval_choice(visible_choice) &&
-        post(approval_confirmation_command)) {
+    if (!approval_confirmation) return;
+    const int64_t age = esp_timer_get_time() - approval_opened_us;
+    if (age < 450000) return; // A double tap on the option must not also confirm it.
+    if (!choice_ready() || !is_approval_choice(visible_choice) ||
+        strcmp(approval_ticket, field(visible_choice, CHOICE_TICKET)) || age >= 30000000) {
         close_approval_confirmation(NULL);
+        show_toast("请重新核对请求", NULL, WARN_SOFT);
+        return;
     }
+    submit_choice("a");
 }
 
 static void review_approval(lv_event_t *event)
 {
-    if (approval_confirmation || choice_pending || !is_approval_choice(visible_choice)) return;
-    strlcpy(approval_confirmation_command, lv_event_get_user_data(event), sizeof(approval_confirmation_command));
+    (void)event;
+    if (approval_confirmation || !choice_ready() || !is_approval_choice(visible_choice)) return;
+    strlcpy(approval_ticket, field(visible_choice, CHOICE_TICKET), sizeof(approval_ticket));
+    approval_opened_us = esp_timer_get_time();
     approval_confirmation = column(lv_screen_active(), 12);
     lv_obj_add_flag(approval_confirmation, LV_OBJ_FLAG_FLOATING | LV_OBJ_FLAG_IGNORE_LAYOUT | LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_size(approval_confirmation, SCREEN_W, SCREEN_H - 30);
@@ -3415,6 +3463,11 @@ static void review_approval(lv_event_t *event)
     fill(approval_confirmation, PAPER, 0);
     label(approval_confirmation, tr("确认批准"), &font_title, INK);
     home_label(approval_confirmation, tr("允许 Codex 执行刚才查看的请求一次"));
+    lv_obj_t *details = column(approval_confirmation, 0);
+    lv_obj_set_flex_grow(details, 1);
+    lv_obj_add_flag(details, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(details, LV_DIR_VER);
+    home_label(details, field(visible_choice, "question"));
     lv_obj_t *confirm = shell_button(approval_confirmation, tr("确认批准"), ACCENT);
     lv_obj_t *cancel = shell_button(approval_confirmation, tr("取消"), PANEL);
     lv_obj_add_event_cb(confirm, confirm_approval, LV_EVENT_CLICKED, NULL);
@@ -3436,8 +3489,11 @@ static void render_choice(const cJSON *choice)
     cJSON_Delete(visible_choice);
     visible_choice = cJSON_Duplicate(choice, true);
     if (!visible_choice) return;
-    const char *id = field(choice, "id");
-    if (strlen(id) != 24 || strspn(id, "0123456789abcdef") != 24) return;
+    if (strlen(field(choice, CHOICE_TICKET)) != CHOICE_TICKET_BYTES - 1) {
+        lv_label_set_text(choice_sheet_title, tr("待核对"));
+        home_label(choice_panel, tr("请在工作站处理此请求。"));
+        return;
+    }
     const bool approval = is_approval_choice(choice);
     const bool allow_text = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(choice, "allowText"));
     const char *heading = tr(approval ? "待审批" : "待你回答");
@@ -3454,10 +3510,7 @@ static void render_choice(const cJSON *choice)
     const cJSON *options = cJSON_GetObjectItemCaseSensitive(choice, "options");
     for (int i = 0; i < cJSON_GetArraySize(options) && i < 3; ++i) {
         const cJSON *option = cJSON_GetArrayItem(options, i);
-        char command[34];
-        snprintf(command, sizeof(command), "choice %s:%d", id, i);
-        char *copy = strdup(command);
-        if (!copy) continue;
+        static const char *const answers[] = {"0", "1", "2"};
         lv_obj_t *item = control(choice_panel, PAPER, true);
         lv_obj_set_width(item, lv_pct(100));
         lv_obj_set_flex_align(item, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
@@ -3471,9 +3524,8 @@ static void render_choice(const cJSON *choice)
             label_width(label(words, description, &font_small, DIM), LV_LABEL_LONG_WRAP);
         }
         label(item, "›", &font_title, DIM);
-        lv_obj_add_event_cb(item, approval && !strcmp(option_label, "批准一次") ? review_approval : on_action,
-            LV_EVENT_CLICKED, copy);
-        lv_obj_add_event_cb(item, free_session, LV_EVENT_DELETE, copy);
+        lv_obj_add_event_cb(item, approval && i == 0 ? review_approval : select_choice,
+            LV_EVENT_CLICKED, (void *)answers[i]);
     }
     if (allow_text && !approval) {
         const bool numeric = !strcmp(field(choice, "inputMode"), "numeric");
@@ -4026,7 +4078,7 @@ void board_screen_request(const char *action, bool wifi, bool quiet, const char 
             set_turn_status("正在停止", WARN);
         } else if (!strcmp(action, "choice")) {
             choice_pending = true;
-            set_turn_status("提交选择", WARN);
+            set_turn_status(is_approval_choice(visible_choice) ? "提交审批" : "提交选择", WARN);
         }
         show_composer();
         lvgl_port_unlock();
@@ -4129,6 +4181,7 @@ static void finish_view(const char *detail)
             display_turn(turn_access == SESSION_READ_ONLY ? "read-only" : "busy", "", false);
         }
     } else {
+        if (pending_view == VIEW_HISTORY) close_approval_confirmation(NULL);
         if (manual) {
             show_toast("刷新失败", agent_refresh_error(detail), WARN_SOFT);
         } else if (should_report_sync_failure()) {
@@ -4256,6 +4309,8 @@ static const char *voice_error_message(const char *detail)
 {
     if (!detail) detail = "";
     if (!strcmp(detail, "wifi-offline")) return "请先连接 Wi-Fi";
+    if (!strcmp(detail, "note-buffer-full")) return "缓存已满，录音已提前停止。";
+    if (!strcmp(detail, "note-timeout")) return "补传超时，未转写的音频已清除。";
     if (!strcmp(detail, "note-space")) return "速记空间不足，请处理已有草稿。";
     if (!strcmp(detail, "out-of-memory")) return "设备内存不足";
     if (!strcmp(detail, "recording-error")) return "请重新录音。";
@@ -4302,6 +4357,7 @@ void board_screen_status(const char *status, const char *detail)
         wifi_online = !strcmp(status, "wifi-online");
         update_network_labels();
         if (!wifi_online) {
+            close_approval_confirmation(NULL);
             workstation_reachable = false;
             if (agent_refreshing && board_wifi_configured()) {
                 stop_agent_refresh(false);
@@ -4363,13 +4419,18 @@ void board_screen_status(const char *status, const char *detail)
         voice_presented_us = 0;
         voice_refresh_pending = shell_page == SHELL_STUDIO_VOICE;
     } else if (!strcmp(status, "note-recording")) {
+        note_buffering = note_buffer_full = false;
         studio_note_recording = note_begin(&notes);
         reset_note_controls();
+    } else if (!strcmp(status, "note-buffering") || !strcmp(status, "note-resumed")) {
+        note_buffering = !strcmp(status, "note-buffering");
     } else if (!strcmp(status, "note-finalizing")) {
+        note_buffer_full = detail && !strcmp(detail, "note-buffer-full");
         studio_note_recording = false;
         studio_note_finalizing = true;
     } else if (!strcmp(status, "note-complete") || !strcmp(status, "note-interrupted")) {
         studio_note_recording = studio_note_finalizing = false;
+        note_buffering = note_buffer_full = false;
         const bool empty = !note_current(&notes)->length;
         note_finish(&notes, !strcmp(status, "note-interrupted"));
         reset_note_controls();
@@ -4458,20 +4519,21 @@ void board_screen_status(const char *status, const char *detail)
     } else if (!strcmp(status, "choice-pending")) {
         choice_pending = true;
         set_turn_status(is_approval_choice(visible_choice) ? "提交审批" : "提交选择", WARN);
+    } else if (!strcmp(status, "choice-unconfirmed")) {
+        choice_pending = false;
+        render_choice(NULL);
+        set_turn_status("待核对", WARN);
+        show_toast("回执待查", "请在工作站核对结果，勿重复提交。", WARN_SOFT);
     } else if (!strcmp(status, "choice-submitted") || !strcmp(status, "choice-rejected")) {
-        const bool approval = is_approval_choice(visible_choice);
         choice_pending = false;
         if (!strcmp(status, "choice-submitted")) {
             render_choice(NULL);
             set_turn_status("已提交", GOOD);
         } else {
-            set_turn_status("请重试", WARN);
-            if (approval) {
+            if (is_approval_choice(visible_choice) || (detail && !strcmp(detail, "choice-expired")))
                 render_choice(NULL);
-                show_toast("审批待核对", tr("正在刷新会话"), WARN_SOFT);
-            } else {
-                show_toast("回答未提交", tr("请重试。"), WARN_SOFT);
-            }
+            set_turn_status("选择未提交", WARN);
+            show_toast("选择未提交", "请重新核对请求", WARN_SOFT);
         }
     } else if (!strcmp(status, "pair-needs-wifi")) {
         show_toast("请先连接 Wi-Fi", NULL, WARN_SOFT);
@@ -4517,6 +4579,7 @@ void board_screen_status(const char *status, const char *detail)
         reset_voice_controls();
         set_turn_status("就绪", GOOD);
     } else if (!strcmp(status, "link-timeout")) {
+        close_approval_confirmation(NULL);
         reading_id[0] = 0;
         history_waiting = false;
         workstation_reachable = false;

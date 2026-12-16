@@ -16,6 +16,7 @@ typedef struct {
     int64_t received_us;
     unsigned frames;
     unsigned attempts;
+    unsigned note_job;
     int http_status;
 } studio_result_t;
 
@@ -23,7 +24,7 @@ esp_err_t board_studio_init(void);
 esp_err_t board_studio_configure(const cJSON *frame);
 bool board_studio_voice_configured(void);
 bool board_studio_transcribe(board_voice_stream_t *stream);
-bool board_studio_transcribe_note(board_voice_stream_t *stream);
+bool board_studio_transcribe_note(board_voice_stream_t *stream, unsigned job_id);
 void board_studio_warm_voice(void);
 bool board_studio_catalog(unsigned before);
 bool board_studio_app(const char *slug);
