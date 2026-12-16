@@ -1,4 +1,5 @@
 #include "mageai_studio.h"
+#include "studio_voice_retry.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -144,9 +145,16 @@ static cJSON *read_response(esp_http_client_handle_t client, studio_result_t *re
     const esp_err_t err = board_http_read_response(client, bytes, STUDIO_RESPONSE_BYTES, &length, &status);
     cJSON *data = err == ESP_OK && length ? cJSON_ParseWithLength(bytes, length + 1) : NULL;
     free(bytes);
-    if (status == 200 && cJSON_IsObject(data)) return data;
     const cJSON *error = cJSON_GetObjectItemCaseSensitive(data, "error");
-    if (cJSON_IsString(error)) strlcpy(result->error, error->valuestring, sizeof(result->error));
+    const char *code = cJSON_IsString(error) ? error->valuestring : NULL;
+    if (status == 200 && cJSON_IsObject(data) && (result->kind != STUDIO_VOICE || !code || !code[0])) {
+        return data;
+    }
+    if (result->kind == STUDIO_VOICE) {
+        const bool interrupted = err != ESP_ERR_INVALID_SIZE && (err != ESP_OK || (status == 200 && !data));
+        code = voice_response_error(status, code, interrupted);
+    }
+    if (code) strlcpy(result->error, code, sizeof(result->error));
     cJSON_Delete(data);
     return NULL;
 }
@@ -154,7 +162,10 @@ static cJSON *read_response(esp_http_client_handle_t client, studio_result_t *re
 static void perform(const studio_job_t *job, studio_result_t *result)
 {
     strlcpy(result->error, "studio-unavailable", sizeof(result->error));
-    if (!board_wifi_online()) return;
+    if (!board_wifi_online()) {
+        strlcpy(result->error, "wifi-offline", sizeof(result->error));
+        return;
+    }
     const bool voice = job->kind == STUDIO_VOICE || job->kind == STUDIO_NOTE;
     const bool warm = job->kind == STUDIO_WARM;
     if (warm && voice_connection) return;
@@ -168,7 +179,10 @@ static void perform(const studio_job_t *job, studio_result_t *result)
     const char *runtime = "runtime=4&storage=none";
 #endif
     if (speech) {
-        if (!credential[0]) return;
+        if (!credential[0]) {
+            strlcpy(result->error, "device-unauthorized", sizeof(result->error));
+            return;
+        }
         const char *origin = paired_token ? CONFIG_MAGEAI_PAIRING_ORIGIN : STUDIO_ORIGIN;
         const int length = snprintf(url, sizeof(url), "%s/v1/device/%s", origin, voice ? "speech" : "clock");
         if (length < 0 || (size_t)length >= sizeof(url)) return;
@@ -204,7 +218,7 @@ static void perform(const studio_job_t *job, studio_result_t *result)
     if (voice) {
         esp_http_client_set_header(client, "Content-Type", "application/vnd.mageai.opus");
         esp_err_t opened = studio_open(client, -1, true);
-        if (reused && opened != ESP_OK) {
+        if (job->kind == STUDIO_NOTE && reused && opened != ESP_OK) {
             esp_http_client_close(client);
             opened = studio_open(client, -1, true);
         }
@@ -215,6 +229,8 @@ static void perform(const studio_job_t *job, studio_result_t *result)
                 result->data = read_response(client, result);
                 result->received_us = esp_timer_get_time();
             }
+        } else {
+            strlcpy(result->error, "voice-connect-failed", sizeof(result->error));
         }
     } else if (job->kind == STUDIO_CLOCK) {
         // The first request opens TLS. Use the shortest subsequent round trip to align clocks.
@@ -247,6 +263,26 @@ static void perform(const studio_job_t *job, studio_result_t *result)
     if (restore) esp_wifi_set_ps(before);
 }
 
+static void perform_voice(const studio_job_t *job, studio_result_t *result)
+{
+    voice_retry_t retry = {0};
+    for (;;) {
+        if (atomic_load(&job->stream->cancelled) || board_wifi_unpaired()) return;
+        *result = (studio_result_t){.kind = STUDIO_VOICE};
+        perform(job, result);
+        if (result->data || atomic_load(&job->stream->cancelled) || board_wifi_unpaired()) return;
+        if (!board_wifi_online()) {
+            strlcpy(result->error, "wifi-offline", sizeof(result->error));
+            return;
+        }
+        const unsigned delay = voice_retry_ms(&retry, result->error);
+        if (!delay) return;
+        // perform discarded the failed client. stream_audio starts at packet zero
+        // on the new connection and only consumes published, immutable packets.
+        vTaskDelay(pdMS_TO_TICKS(delay));
+    }
+}
+
 static void studio_task(void *arg)
 {
     (void)arg;
@@ -260,7 +296,8 @@ static void studio_task(void *arg)
         }
         studio_result_t result = {.kind = job.kind};
         strlcpy(result.slug, job.slug, sizeof(result.slug));
-        perform(&job, &result);
+        if (job.kind == STUDIO_VOICE) perform_voice(&job, &result);
+        else perform(&job, &result);
         for (unsigned retry = 0; job.kind == STUDIO_NOTE && retry < 2 && !result.data &&
             !strcmp(result.error, "voice-busy"); ++retry) {
             vTaskDelay(pdMS_TO_TICKS(2000U << retry));
@@ -271,8 +308,8 @@ static void studio_task(void *arg)
             continue;
         }
         if (job.stream && !result.data) atomic_store(&job.stream->cancelled, true);
+        const TickType_t timeout = job.stream ? portMAX_DELAY : pdMS_TO_TICKS(300);
         board_voice_stream_release(job.stream);
-        const TickType_t timeout = job.kind == STUDIO_NOTE ? portMAX_DELAY : pdMS_TO_TICKS(300);
         if (xQueueSend(results, &result, timeout) != pdTRUE) cJSON_Delete(result.data);
     }
 }

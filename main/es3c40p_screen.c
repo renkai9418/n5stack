@@ -6,6 +6,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "agent_link_session.h"
 #include "chat_markdown.h"
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
@@ -176,6 +177,7 @@ static lv_obj_t *send_button;
 static lv_obj_t *discard_button;
 static lv_obj_t *redo_button;
 static lv_obj_t *record_button;
+static lv_obj_t *session_retry_button;
 static lv_obj_t *stop_button;
 static lv_obj_t *confirmation;
 static lv_obj_t *choice_panel;
@@ -226,7 +228,7 @@ static char cached_chat_id[33];
 static char cached_chat_title[363];
 static bool cached_chat_active;
 static bool cached_chat_title_is_placeholder;
-static bool cached_chat_read_only;
+static session_access_t cached_chat_access;
 static bool waiting_history;
 static bool chat_title_is_placeholder;
 static lv_font_t font_small;
@@ -236,7 +238,8 @@ static lv_font_t font_chat_bold;
 static lv_font_t font_chat_code;
 static bool draft_visible;
 static bool turn_active;
-static bool turn_read_only;
+static session_access_t turn_access;
+static session_retry_t session_retry;
 static bool recording_active;
 static bool transcription_pending;
 
@@ -606,16 +609,23 @@ static void show_composer(void)
     lv_obj_set_flag(draft_view, LV_OBJ_FLAG_HIDDEN, !chat || !draft_visible);
     lv_obj_set_flag(confirmation, LV_OBJ_FLAG_HIDDEN, !chat || !draft_visible);
     const bool voice = recording_active || transcription_pending;
-    const bool record = chat && (voice ||
-        (!draft_visible && !turn_active && !turn_read_only && !waiting_history));
+    const bool locked = turn_access != SESSION_WRITABLE || waiting_history;
+    const bool record = chat && (voice || (!draft_visible && !turn_active && !locked));
     lv_obj_set_flag(record_button, LV_OBJ_FLAG_HIDDEN, !record);
-    lv_obj_set_flag(stop_button, LV_OBJ_FLAG_HIDDEN, !chat || !turn_active || voice);
+    lv_obj_set_flag(stop_button, LV_OBJ_FLAG_HIDDEN, !chat || !turn_active || voice || locked);
+    const bool retry = chat && !voice && turn_access == SESSION_RECHECK;
+    lv_obj_set_flag(session_retry_button, LV_OBJ_FLAG_HIDDEN, !retry);
+    if (retry) {
+        disable_control(session_retry_button, session_retry.checking);
+        lv_label_set_text_static(lv_obj_get_child(session_retry_button, 0),
+            tr(session_retry.checking ? "正在刷新会话" : "重新检查会话"));
+    }
     sync_choice_sheet();
     disable_control(record_button, transcription_pending);
     const bool checking = unconfirmed_session_id[0] != '\0';
-    disable_control(send_button, !draft_visible || send_pending || checking || waiting_history || turn_read_only);
+    disable_control(send_button, !draft_visible || send_pending || checking || locked);
     disable_control(discard_button, send_pending);
-    disable_control(redo_button, send_pending || checking);
+    disable_control(redo_button, send_pending || checking || locked);
     disable_control(stop_button, stop_pending);
     const char *send_label = checking ? tr("待核对") : send_pending ? tr("发送中") : tr("发送");
     const char *stop_label = stop_pending ? tr("正在停止") : tr("停止");
@@ -780,6 +790,26 @@ static void check_screen_idle(void)
     }
 }
 
+static void recheck_session(lv_event_t *event)
+{
+    if (shell_page != SHELL_AGENT || !screen_awake || visible_view != VIEW_HISTORY ||
+        !visible_session_id[0] || turn_access != SESSION_RECHECK || session_retry.checking ||
+        recording_active || transcription_pending || send_pending || choice_pending) return;
+    if (board_wifi_configured() && !wifi_online) {
+        if (event) show_toast("请先连接 Wi-Fi", NULL, WARN_SOFT);
+        return;
+    }
+    char command[sizeof(visible_session_id) + sizeof("retry-session ")];
+    snprintf(command, sizeof(command), "retry-session %s", visible_session_id);
+    if (post(command)) {
+        session_retry.checking = true;
+        show_composer();
+    } else {
+        session_retry.next_us = esp_timer_get_time() + 1000000;
+        if (event) show_toast("请稍等", "请稍后重试。", WARN_SOFT);
+    }
+}
+
 static void update_clock(lv_timer_t *timer)
 {
     (void)timer;
@@ -789,6 +819,7 @@ static void update_clock(lv_timer_t *timer)
         if (screen_awake) show_toast("导入已超时", NULL, WARN_SOFT);
     }
     const int64_t now = esp_timer_get_time();
+    if (session_retry_due(&session_retry, now)) recheck_session(NULL);
     const int64_t remaining_us = timer_end_us - now;
     for (size_t i = 0; i < STUDIO_APP_LIMIT; ++i) {
         studio_timer_t *countdown = &studio_timers[i];
@@ -2835,6 +2866,11 @@ static void create_ui(void)
     record_text = label(record_button, tr("按住说话"), &font_body, PAPER);
     lv_obj_add_event_cb(record_button, on_action, LV_EVENT_ALL, "record");
 
+    session_retry_button = control(composer, PANEL, true);
+    lv_obj_set_width(session_retry_button, lv_pct(100));
+    label(session_retry_button, tr("重新检查会话"), &font_body, INK);
+    lv_obj_add_event_cb(session_retry_button, recheck_session, LV_EVENT_CLICKED, NULL);
+
     stop_button = control(composer, BAD_SOFT, false);
     lv_obj_set_width(stop_button, lv_pct(100));
     label(stop_button, LV_SYMBOL_STOP, &lv_font_montserrat_14, BAD);
@@ -3052,12 +3088,6 @@ static const char *turn_label(const char *state)
     return "状态未知";
 }
 
-static bool working(const char *state)
-{
-    return !strcmp(state, "running") || !strcmp(state, "waiting-on-workstation") ||
-        !strcmp(state, "waiting-for-input") || !strcmp(state, "cancelling");
-}
-
 static lv_obj_t *home_label(lv_obj_t *parent, const char *text)
 {
     lv_obj_t *obj = label(parent, text, &font_body, INK);
@@ -3070,7 +3100,7 @@ static uint32_t phase_color(const char *state)
     if (!strcmp(state, "completed")) return GOOD;
     if (!strcmp(state, "running")) return ACCENT;
     if (!strcmp(state, "failed")) return BAD;
-    if (working(state) || !strcmp(state, "busy") || !strcmp(state, "unknown")) return WARN;
+    if (session_turn_active(state) || !strcmp(state, "busy") || !strcmp(state, "unknown")) return WARN;
     return DIM;
 }
 
@@ -3632,7 +3662,9 @@ static void display_turn(const char *state, const char *reason, bool approval_he
     if (!strcmp(state, "waiting-on-workstation")) {
         if (approval_here) dismiss_toast();
         else show_toast("请在工作站审批", reason, WARN_SOFT);
-    } else if (!strcmp(state, "busy") || !strcmp(state, "read-only") || !strcmp(state, "failed")) {
+    } else if (!strcmp(state, "busy")) {
+        show_toast("被占用", "请先退出占用会话的客户端，设备会自动重试。", WARN_SOFT);
+    } else if (!strcmp(state, "read-only") || !strcmp(state, "failed")) {
         show_toast(turn_label(state), reason, WARN_SOFT);
     }
 }
@@ -3702,7 +3734,7 @@ void board_screen_navigate(const char *session)
         strlcpy(cached_chat_title, lv_label_get_text(chat_title), sizeof(cached_chat_title));
         cached_chat_active = turn_active;
         cached_chat_title_is_placeholder = chat_title_is_placeholder;
-        cached_chat_read_only = turn_read_only;
+        cached_chat_access = turn_access;
     }
     visible_items = NULL;
     visible_view = chat ? VIEW_HISTORY : VIEW_SESSIONS;
@@ -3713,7 +3745,8 @@ void board_screen_navigate(const char *session)
     render_choice(NULL);
     waiting_history = chat;
     turn_active = false;
-    turn_read_only = false;
+    turn_access = chat ? SESSION_RECHECK : SESSION_WRITABLE;
+    session_retry = (session_retry_t){0};
 
     if (chat) {
         if (!strcmp(session, cached_chat_id) && chat_cache) {
@@ -3721,9 +3754,8 @@ void board_screen_navigate(const char *session)
             chat_cache = NULL;
             chat_title_is_placeholder = cached_chat_title_is_placeholder;
             lv_label_set_text(chat_title, chat_title_is_placeholder ? tr("会话") : cached_chat_title);
-            waiting_history = false;
             turn_active = cached_chat_active;
-            turn_read_only = cached_chat_read_only;
+            if (cached_chat_access == SESSION_READ_ONLY) turn_access = SESSION_READ_ONLY;
         } else {
             const cJSON *item = NULL;
             const cJSON *record;
@@ -3737,6 +3769,7 @@ void board_screen_navigate(const char *session)
             chat_title_is_placeholder = !title[0];
             lv_label_set_text(chat_title, title[0] ? title : tr("会话"));
         }
+        if (turn_access == SESSION_RECHECK) session_retry_schedule(&session_retry, esp_timer_get_time());
         if (!show_unconfirmed_delivery()) set_turn_status("同步中", WARN);
     } else {
         visible_items = home_cache;
@@ -3760,7 +3793,10 @@ void board_screen_request(const char *action, bool wifi, bool quiet, const char 
             strlcpy(pending_session_id, session, sizeof(pending_session_id));
         }
     }
-    if (!quiet && state_label && lvgl_port_lock(0)) {
+    if ((!quiet || pending_view == VIEW_HISTORY) && state_label && lvgl_port_lock(0)) {
+        if (pending_view == VIEW_HISTORY && !strcmp(session, visible_session_id) && turn_access == SESSION_RECHECK) {
+            session_retry.checking = true;
+        }
         if (!strcmp(action, "transcribe")) {
             show_voice_processing();
         } else if (!strcmp(action, "send")) {
@@ -3802,6 +3838,15 @@ static const char *agent_refresh_error(const char *detail)
     return "工作站暂不可达";
 }
 
+static void set_session_access(session_access_t access)
+{
+    if (waiting_history) session_retry = (session_retry_t){0};
+    turn_access = access;
+    waiting_history = false;
+    if (access == SESSION_RECHECK) session_retry_schedule(&session_retry, esp_timer_get_time());
+    else session_retry = (session_retry_t){0};
+}
+
 static void finish_view(const char *detail)
 {
     if (pending_view == VIEW_NONE) return;
@@ -3819,24 +3864,28 @@ static void finish_view(const char *detail)
         const int32_t scroll = same_view ? lv_obj_get_scroll_y(items) : 0;
         const bool follow = !same_view || lv_obj_get_scroll_bottom(items) < 20;
         sync_failed = false;
-        turn_active = chat && working(pending_turn);
+        const bool rechecking = chat && turn_access == SESSION_RECHECK && !waiting_history;
+        set_session_access(chat ? session_access(pending_turn) : SESSION_WRITABLE);
+        turn_active = chat && session_turn_active(pending_turn);
         if (!turn_active) stop_pending = false;
         if (chat) {
             if (pending_title[0]) {
                 chat_title_is_placeholder = false;
                 lv_label_set_text(chat_title, pending_title);
             }
-            if (!draft_visible && !recording_active && !transcription_pending && !stop_pending &&
-                !choice_pending && !show_unconfirmed_delivery()) {
-                display_turn(pending_turn, pending_reason, is_approval_choice(pending_choice));
+            if (!recording_active && !transcription_pending && !stop_pending && !choice_pending &&
+                !show_unconfirmed_delivery()) {
+                if (rechecking && turn_access == SESSION_WRITABLE && shell_page == SHELL_AGENT) {
+                    show_toast("会话已恢复", NULL, GOOD_SOFT);
+                }
+                if (draft_visible && turn_access == SESSION_WRITABLE) set_turn_status("确认草稿", DIM);
+                else display_turn(pending_turn, pending_reason, is_approval_choice(pending_choice));
             }
         }
-        waiting_history = false;
-        turn_read_only = chat && (!strcmp(pending_turn, "busy") || !strcmp(pending_turn, "read-only"));
         const bool changed = !same_view || !visible_items || !cJSON_Compare(pending_items, visible_items, true);
         visible_view = pending_view;
         strlcpy(visible_session_id, pending_session_id, sizeof(visible_session_id));
-        render_choice(chat ? pending_choice : NULL);
+        render_choice(chat && turn_access == SESSION_WRITABLE ? pending_choice : NULL);
         show_composer();
 
         if (changed) {
@@ -3852,6 +3901,13 @@ static void finish_view(const char *detail)
             }
         }
         if (manual) show_toast("已更新", NULL, GOOD_SOFT);
+    } else if (pending_view == VIEW_HISTORY && session_denied(detail)) {
+        set_session_access(session_access(detail));
+        turn_active = stop_pending = false;
+        render_choice(NULL);
+        if (!show_unconfirmed_delivery()) {
+            display_turn(turn_access == SESSION_READ_ONLY ? "read-only" : "busy", "", false);
+        }
     } else {
         if (manual) {
             show_toast("刷新失败", agent_refresh_error(detail), WARN_SOFT);
@@ -3862,6 +3918,9 @@ static void finish_view(const char *detail)
         sync_failed = true;
         if (waiting_history && !recording_active && !transcription_pending) {
             set_turn_status("同步失败", WARN);
+        }
+        if (pending_view == VIEW_HISTORY && turn_access == SESSION_RECHECK) {
+            set_session_access(SESSION_RECHECK);
         }
     }
     clear_pending_view();
@@ -3953,8 +4012,10 @@ static void clear_workstation_view(void)
     dismiss_toast();
     reset_voice_controls();
     send_pending = stop_pending = choice_pending = false;
-    waiting_history = sync_failed = turn_active = turn_read_only = draft_visible = false;
-    cached_chat_active = cached_chat_read_only = cached_chat_title_is_placeholder = false;
+    set_session_access(SESSION_WRITABLE);
+    sync_failed = turn_active = draft_visible = false;
+    cached_chat_access = SESSION_WRITABLE;
+    cached_chat_active = cached_chat_title_is_placeholder = false;
     chat_title_is_placeholder = false;
     cached_chat_id[0] = cached_chat_title[0] = visible_session_id[0] = unconfirmed_session_id[0] = '\0';
     displayed_turn[0] = displayed_reason[0] = '\0';
@@ -3967,6 +4028,19 @@ static void clear_workstation_view(void)
     cJSON_Delete(chat_cache);
     visible_items = home_cache = chat_cache = NULL;
     if (shell_page == SHELL_USAGE) show_shell(SHELL_WORKSTATION);
+}
+
+static const char *voice_error_message(const char *detail)
+{
+    if (!detail) detail = "";
+    if (!strcmp(detail, "wifi-offline")) return "请先连接 Wi-Fi";
+    if (!board_studio_voice_configured() || !strcmp(detail, "device-unauthorized")) return "请先绑定工作站";
+    if (!strcmp(detail, "voice-busy") || !strcmp(detail, "voice-queue-full")) return "转写繁忙，请稍后重试。";
+    if (!strcmp(detail, "voice-connect-failed")) return "请检查网络后重试。";
+    if (!strcmp(detail, "cloud-audio-interrupted")) return "录音上传中断，请重新录音。";
+    if (!strcmp(detail, "voice-response-interrupted")) return "未收到转写结果，请重试。";
+    if (!strcmp(detail, "invalid-audio")) return "请重新录音。";
+    return "服务器转写暂不可用";
 }
 
 void board_screen_status(const char *status, const char *detail)
@@ -4020,6 +4094,11 @@ void board_screen_status(const char *status, const char *detail)
         } else {
             start_agent_refresh();
         }
+    } else if (!strcmp(status, "session-retry-skipped")) {
+        if (detail && !strcmp(detail, visible_session_id) && turn_access == SESSION_RECHECK) {
+            session_retry.checking = false;
+            session_retry.next_us = esp_timer_get_time() + 1000000;
+        }
     } else if (!strcmp(status, "workstation-reply")) {
         if (detail && !strcmp(detail, WIFI_WORKSTATION_UNPAIRED)) {
             clear_workstation_view();
@@ -4061,9 +4140,9 @@ void board_screen_status(const char *status, const char *detail)
         studio_note_page = 0;
         if (studio_note_view && studio_voice_button) lv_obj_scroll_to_y(studio_note_view, 0, LV_ANIM_OFF);
     } else if (!strcmp(status, "studio-voice-unavailable")) {
+        if (recording_active || transcription_pending) set_turn_status("请重试", WARN);
         reset_voice_controls();
-        const bool needs_pairing = !board_studio_voice_configured() || (detail && !strcmp(detail, "device-unauthorized"));
-        show_toast(needs_pairing ? "请先绑定工作站" : "服务器转写暂不可用", NULL, WARN_SOFT);
+        show_toast("转写未完成", voice_error_message(detail), WARN_SOFT);
     } else if (!strcmp(status, "studio-unavailable")) {
         if (studio_catalog_state == FETCH_PENDING) studio_catalog_state = FETCH_ERROR;
         if (studio_app_state == FETCH_PENDING) studio_app_state = FETCH_ERROR;
@@ -4182,6 +4261,10 @@ void board_screen_status(const char *status, const char *detail)
         set_turn_status("就绪", GOOD);
     } else if (!strcmp(status, "link-timeout")) {
         workstation_reachable = false;
+        if (pending_view == VIEW_HISTORY && pending_matches_view() && turn_access == SESSION_RECHECK) {
+            set_session_access(SESSION_RECHECK);
+            if (!show_unconfirmed_delivery()) set_turn_status("同步失败", WARN);
+        }
         if (agent_refreshing) {
             stop_agent_refresh(false);
             show_toast("刷新失败", workstation_bound ? "工作站响应超时，请稍后重试。" : "请先绑定工作站", WARN_SOFT);
@@ -4230,7 +4313,8 @@ void board_screen_record(const cJSON *record)
         strlcpy(pending_reason, field(record, "reason"), sizeof(pending_reason));
     } else if (pending_view == VIEW_HISTORY && !strcmp(kind, "session-meta")) {
         strlcpy(pending_title, field(record, "title"), sizeof(pending_title));
-        strlcpy(pending_session_id, field(record, "id"), sizeof(pending_session_id));
+        const char *id = field(record, "id");
+        if (id[0] && strcmp(id, pending_session_id)) pending_incomplete = true;
     } else if (pending_view == VIEW_HISTORY && !strcmp(kind, "choice")) {
         cJSON_Delete(pending_choice);
         pending_choice = cJSON_Duplicate(record, true);

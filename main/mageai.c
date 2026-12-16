@@ -20,6 +20,7 @@
 #endif
 
 #if CONFIG_MAGEAI_DISPLAY_BOARD
+#include "agent_link_session.h"
 #include "es3c40p.h"
 #include "es3c40p_wifi.h"
 #include "es3c40p_relay.h"
@@ -429,6 +430,18 @@ static void end_pairing(void)
 static bool pairing_active(void)
 {
     return online_pairing || pairing_id[0];
+}
+
+static void retry_session(const char *id)
+{
+    if (!showing_history || strcmp(session, id)) return;
+    if (!waiting_for && !capture_active && !studio_transcript_pending && !pairing_active() &&
+        !deferred_wifi_session[0] && !deferred_wifi_command && !deferred_wifi_choice[0] &&
+        request_audio("history", NULL, NULL, 0, true, NULL)) {
+        last_poll = xTaskGetTickCount();
+    } else {
+        board_screen_status("session-retry-skipped", id);
+    }
 }
 
 static void begin_online_pairing(void)
@@ -905,7 +918,7 @@ static void command(const char *line)
         if (capture_active || studio_transcript_pending || note_active || board_wifi_setup_active()) {
             status("busy", NULL);
         } else if (!board_studio_voice_configured() || !board_wifi_online()) {
-            status("studio-voice-unavailable", NULL);
+            status("studio-voice-unavailable", board_wifi_online() ? "device-unauthorized" : "wifi-offline");
         } else if (board_screen_note_can_start()) {
             board_voice_stream_t *stream = board_voice_stream_create();
             const esp_err_t err = stream ? board_mic_begin_note(stream, submit_note_segment, post_recording) : ESP_ERR_NO_MEM;
@@ -929,7 +942,7 @@ static void command(const char *line)
         bool standalone = !strcmp(line, "record-start-studio");
         bool answering = !strcmp(line, "record-start-answer");
         if (!diagnostic && (!board_studio_voice_configured() || !board_wifi_online())) {
-            status("studio-voice-unavailable", NULL);
+            status("studio-voice-unavailable", board_wifi_online() ? "device-unauthorized" : "wifi-offline");
             return;
         }
         if (capture_active || note_active || (!diagnostic && (studio_transcript_pending ||
@@ -953,7 +966,7 @@ static void command(const char *line)
                 } else {
                     atomic_store(&stream->cancelled, true);
                     board_mic_end();
-                    status("studio-voice-unavailable", NULL);
+                    status("studio-voice-unavailable", board_wifi_online() ? "voice-queue-full" : "wifi-offline");
                 }
             }
             board_voice_stream_release(stream);
@@ -1362,7 +1375,8 @@ static void handle_wifi_result(wifi_result_t result)
         } else {
             status("send-rejected", NULL);
         }
-        if (result.data || result.delivery_unknown || !strcmp(result.error, "stale-workstation")) {
+        if (result.data || result.delivery_unknown || !strcmp(result.error, "stale-workstation") ||
+            session_denied(result.error)) {
             monitor_session(waiting_session);
         }
     }
@@ -1378,6 +1392,8 @@ static void handle_wifi_result(wifi_result_t result)
         status(result.data ? "choice-submitted" : "choice-rejected", NULL);
         monitor_session(waiting_session);
     }
+    if (!strcmp(result.action, "history") && showing_history && !strcmp(waiting_session, session) &&
+        session_denied(result.error)) monitor_history = false;
     if (result.data) {
         if (!strcmp(result.action, "list")) {
             wifi_array(cJSON_GetObjectItemCaseSensitive(result.data, "agents"), "agent");
@@ -1385,15 +1401,9 @@ static void handle_wifi_result(wifi_result_t result)
         } else if (!strcmp(result.action, "history")) {
             cJSON *turn = cJSON_GetObjectItemCaseSensitive(result.data, "turn");
             const cJSON *state = cJSON_GetObjectItemCaseSensitive(turn, "state");
-            if (cJSON_IsString(state) && showing_history && !strcmp(waiting_session, session)) {
-                const char *name = state->valuestring;
-                if (!strcmp(name, "running") || !strcmp(name, "waiting-on-workstation") ||
-                    !strcmp(name, "waiting-for-input") || !strcmp(name, "cancelling")) {
-                    monitor_history = true;
-                    monitor_started = xTaskGetTickCount();
-                } else if (strcmp(name, "unknown")) {
-                    monitor_history = false;
-                }
+            if (showing_history && !strcmp(waiting_session, session)) {
+                monitor_history = cJSON_IsString(state) && session_turn_active(state->valuestring);
+                if (monitor_history) monitor_started = xTaskGetTickCount();
             }
             wifi_record(turn, "turn");
             wifi_record(cJSON_GetObjectItemCaseSensitive(result.data, "session"), "session-meta");
@@ -1795,6 +1805,8 @@ void app_main(void)
             }
             if (!strcmp(screen_command.line, "agent-refresh")) {
                 board_screen_status("agent-refresh", refresh_agent_list());
+            } else if (!strncmp(screen_command.line, "retry-session ", 14)) {
+                retry_session(screen_command.line + 14);
             } else {
                 command(screen_command.line);
             }

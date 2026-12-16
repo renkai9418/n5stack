@@ -42,6 +42,10 @@ idf.py -B build-es3c40p-dev -D SDKCONFIG="$PWD/build-es3c40p-dev/sdkconfig" -D "
 
 点会话查看近期历史，点 **Stop** 请求取消任务。用配对码绑定后，按住 **Hold to talk** 录音，设备同时通过 Wi-Fi 把音频发给 Studio 转写。转写出现在可滚动的草稿区域，点 **Send** 才进入 Codex 会话，也可以点 **Discard**。串口 `mic-test` 命令读取 1 秒并报告采样数和幅度，不转写或提交。
 
+会话显示「被占用」时，请先让其他客户端释放该会话。保持屏幕亮起并停留在详情页，设备会在 3 秒后复查，仍被占用时逐步延长间隔，最长 30 秒。也可以点「重新检查会话」立即复查。复查只读取会话详情，保留草稿，工作站明确标为只读的会话不会自动重试。
+
+Agent Link 转写遇到临时连接故障时会重新连接一次，从本次录音的第一帧重新上传。服务繁忙时会稍后再试，每次录音总共最多重试两次。转写成功后仍须确认发送。若提示绑定工作站，请检查配对和语音授权。
+
 ### Wi-Fi 联调
 
 已绑定的 ES3C40P 可以复用原来的 Wi-Fi、HTTPS 证书和设备令牌连接轻量 Codex 工作站。以下为旧版 Orca 工作站的局域网联调流程。日常使用可直接走下文的公网配对。
@@ -246,6 +250,8 @@ cc -I main main/yixing_y2_battery_estimate.c tests/yixing_y2_battery_estimate_te
 for mode in h u c r; do /tmp/n5-y2-test "$mode" || exit 1; done
 cc tests/sd_media_file_test.c -o /tmp/n5-sd-test && /tmp/n5-sd-test
 cc tests/workstation_send_test.c -o /tmp/n5-send-test && /tmp/n5-send-test
+cc tests/agent_link_test.c -o /tmp/n5-agent-link-test && /tmp/n5-agent-link-test
+cc tests/es3c40p_strings_test.c -o /tmp/n5-strings-test && /tmp/n5-strings-test
 python tests/board_console_test.py
 python tests/package_firmware_test.py "$IDF_PATH" build-ota-yixing-y2 build-ota-es3c40p build-es3c40p-dev
 ```

@@ -1,4 +1,5 @@
 #include "es3c40p_wifi.h"
+#include "agent_link_session.h"
 #include "es3c40p_portal.h"
 #include "es3c40p_relay.h"
 #if CONFIG_MAGEAI_OTA_UPDATES
@@ -366,16 +367,22 @@ static cJSON *call(const char *path, const void *body, size_t size, const char *
     return NULL;
 }
 
-static void remember_session_context(const char *session, const cJSON *snapshot)
+static bool remember_session_context(const char *session, const cJSON *snapshot)
 {
+    session_context.session[0] = 0;
+    const char *id = field(cJSON_GetObjectItemCaseSensitive(snapshot, "session"), "id");
+    if (id && strcmp(id, session)) return false;
+    const cJSON *turn = cJSON_GetObjectItemCaseSensitive(snapshot, "turn");
+    if (session_access(field(turn, "state")) != SESSION_WRITABLE) return true;
+
+    // Never announce recovery on an idle snapshot without a valid write fence.
     const cJSON *fence = cJSON_GetObjectItemCaseSensitive(snapshot, "fence");
     const cJSON *time = cJSON_GetObjectItemCaseSensitive(snapshot, "serverTime");
     if (!cJSON_IsNumber(fence) || fence->valuedouble < 0 || fence->valuedouble > 9007199254740991.0 ||
+        fence->valuedouble != (int64_t)fence->valuedouble ||
         !cJSON_IsNumber(time) || time->valuedouble < 1e12 || time->valuedouble >= 1e13) {
-        session_context.session[0] = 0;
-        return;
+        return false;
     }
-    const cJSON *turn = cJSON_GetObjectItemCaseSensitive(snapshot, "turn");
     const char *turn_id = field(turn, "turnId");
     strlcpy(session_context.session, session, sizeof(session_context.session));
     strlcpy(session_context.turn,
@@ -384,6 +391,7 @@ static void remember_session_context(const char *session, const cJSON *snapshot)
     session_context.fence = fence->valuedouble;
     session_context.server_ms = (int64_t)time->valuedouble;
     session_context.received_us = esp_timer_get_time();
+    return true;
 }
 
 static cJSON *history(const char *session, wifi_result_t *result)
@@ -391,7 +399,12 @@ static cJSON *history(const char *session, wifi_result_t *result)
     char path[70];
     snprintf(path, sizeof(path), "/sessions/%s/history?compact=1", session);
     cJSON *snapshot = call(path, NULL, 0, NULL, false, result);
-    if (snapshot) remember_session_context(session, snapshot);
+    if (snapshot && !remember_session_context(session, snapshot)) {
+        cJSON_Delete(snapshot);
+        strlcpy(result->error, "Invalid workstation reply", sizeof(result->error));
+        return NULL;
+    }
+    if (!snapshot && session_denied(result->error)) session_context.session[0] = 0;
     return snapshot;
 }
 
@@ -407,16 +420,20 @@ static bool ensure_session_context(const char *session, bool need_turn, wifi_res
     if (session_context_ready(session, need_turn)) return true;
     cJSON *snapshot = history(session, result);
     if (!snapshot) return false;
+    const char *state = field(cJSON_GetObjectItemCaseSensitive(snapshot, "turn"), "state");
+    const bool ready = session_context_ready(session, need_turn);
+    if (!ready) {
+        const char *error = session_denied(state) ? state : need_turn ? "No active turn" : "Session unavailable";
+        strlcpy(result->error, error, sizeof(result->error));
+    }
     cJSON_Delete(snapshot);
-    if (session_context_ready(session, need_turn)) return true;
-    strlcpy(result->error, need_turn ? "No active turn" : "Session unavailable", sizeof(result->error));
-    return false;
+    return ready;
 }
 
 static cJSON *call_mutation(const char *path, const char *body, wifi_result_t *result)
 {
     cJSON *reply = call(path, body, strlen(body), "application/json", true, result);
-    if (!reply && !strcmp(result->error, "stale-workstation")) {
+    if (!reply && (!strcmp(result->error, "stale-workstation") || session_denied(result->error))) {
         session_context.session[0] = 0;
     }
     return reply;
