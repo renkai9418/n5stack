@@ -26,6 +26,7 @@
 #include "es3c40p_relay.h"
 #include "mageai_app_import.h"
 #include "mageai_pairing.h"
+#include "note_buffer.h"
 #if CONFIG_MAGEAI_OTA_UPDATES
 #include "mageai_ota.h"
 #endif
@@ -82,7 +83,16 @@ static bool studio_voice_only;
 static bool discard_studio_transcript;
 static bool note_active;
 static char note_error[48];
-static atomic_uint note_segments;
+static note_buffer_t note_buffer;
+static unsigned next_note_job;
+static struct {
+    unsigned in_flight;
+    unsigned failures;
+    int64_t retry_us;
+    int64_t drain_until_us;
+    bool buffering;
+    bool aborting;
+} note_upload;
 static int64_t studio_record_released;
 static cJSON *studio_metrics;
 static int64_t studio_metrics_received;
@@ -105,6 +115,7 @@ static const char *deferred_wifi_command;
 static char deferred_wifi_session[SESSION_ID_LENGTH + 6];
 #define CHOICE_COMMAND_CAPACITY (BOARD_ANSWER_MAX_BYTES + 34)
 static char deferred_wifi_choice[CHOICE_COMMAND_CAPACITY];
+static int64_t deferred_choice_us;
 static bool answer_recording;
 static bool last_wifi_online;
 static bool showing_history;
@@ -167,10 +178,7 @@ static void post_recording(int16_t *pcm, size_t bytes, esp_err_t error, bool dia
 
 static bool submit_note_segment(board_voice_stream_t *stream)
 {
-    atomic_fetch_add(&note_segments, 1);
-    if (board_studio_transcribe_note(stream)) return true;
-    atomic_fetch_sub(&note_segments, 1);
-    return false;
+    return note_enqueue(&note_buffer, stream);
 }
 #endif
 
@@ -421,6 +429,27 @@ static void navigate(const char *id)
     }
 }
 
+// The touch path uses a local ticket. Legacy serial replies can only supply
+// a full question ID. Never carry a decision over a long poll.
+static void screen_choice(const char *answer, int64_t tapped_us)
+{
+    if (waiting_choice || deferred_wifi_choice[0]) return;
+    if (showing_history && board_screen_is_awake() && board_screen_agent_visible() &&
+        board_wifi_configured() && board_wifi_online() && !capture_active && !studio_transcript_pending &&
+        !deferred_wifi_command && !deferred_wifi_session[0] &&
+        esp_timer_get_time() - tapped_us < 10000000) {
+        if (waiting_for && waiting_wifi_poll) {
+            strcpy(deferred_wifi_choice, answer);
+            deferred_choice_us = tapped_us;
+            status("choice-pending", NULL);
+            return;
+        }
+        if (!waiting_for && request("choice", answer)) return;
+    }
+    status("choice-rejected", NULL);
+    monitor_session(session);
+}
+
 static void end_pairing(void)
 {
     if (!pairing_id[0] && !online_pairing) return;
@@ -454,7 +483,7 @@ static void begin_online_pairing(void)
         status("pair-needs-wifi", NULL);
         return;
     }
-    if (pairing_active() || capture_active || studio_transcript_pending ||
+    if (pairing_active() || note_active || capture_active || studio_transcript_pending ||
         (waiting_for && !waiting_wifi_poll) || !mageai_pairing_start()) {
         status("pair-busy", NULL);
         return;
@@ -493,7 +522,7 @@ static void begin_pairing(void)
         status("pair-needs-wifi", NULL);
         return;
     }
-    if (online_pairing || capture_active || board_wifi_setup_active() || (waiting_for && !waiting_wifi_poll)) {
+    if (online_pairing || note_active || capture_active || board_wifi_setup_active() || (waiting_for && !waiting_wifi_poll)) {
         status("pair-busy", NULL);
         return;
     }
@@ -740,19 +769,9 @@ static void command(const char *line)
     } else if (strcmp(line, "history") == 0) {
         request("history", NULL);
 #if CONFIG_MAGEAI_DISPLAY_BOARD
-    } else if (strncmp(line, "choice ", 7) == 0 && strlen(line) < CHOICE_COMMAND_CAPACITY &&
-               strlen(line + 7) >= 26) {
-        if (!board_wifi_configured()) {
-            status("wifi-unavailable", "选择功能需要连接 Wi-Fi");
-        } else if (waiting_for && waiting_wifi_poll) {
-            if (!deferred_wifi_choice[0] && !deferred_wifi_command && !capture_active &&
-                !studio_transcript_pending) {
-                strcpy(deferred_wifi_choice, line);
-                status("choice-pending", NULL);
-            }
-        } else {
-            request("choice", line + 7);
-        }
+    } else if (!strncmp(line, "choice ", 7) && strlen(line) < CHOICE_COMMAND_CAPACITY &&
+               strspn(line + 7, "0123456789abcdef") == 24 && line[31] == ':' && line[32]) {
+        screen_choice(line + 7, esp_timer_get_time());
 #endif
     } else if (strncmp(line, "draft ", 6) == 0) {
         if (waiting_for) {
@@ -860,7 +879,7 @@ static void command(const char *line)
             }
         }
     } else if (strcmp(line, "relay-clear") == 0) {
-        if (waiting_for || capture_active) {
+        if (waiting_for || capture_active || note_active) {
             status("busy", NULL);
             return;
         }
@@ -871,7 +890,7 @@ static void command(const char *line)
             esp_restart();
         }
     } else if (strcmp(line, "wifi-reset") == 0) {
-        if (waiting_for || capture_active) {
+        if (waiting_for || capture_active || note_active) {
             status("busy", NULL);
             return;
         }
@@ -918,17 +937,18 @@ static void command(const char *line)
         cJSON_AddNumberToObject(frame, "elapsedUs", (double)elapsed);
         write_frame(frame);
     } else if (!strcmp(line, "note-start")) {
-        if (capture_active || studio_transcript_pending || note_active || board_wifi_setup_active()) {
+        if (capture_active || studio_transcript_pending || note_active || pairing_active() || board_wifi_setup_active()) {
             status("busy", NULL);
         } else if (!board_studio_voice_configured() || !board_wifi_online()) {
             status("studio-voice-unavailable", board_wifi_online() ? "device-unauthorized" : "wifi-offline");
         } else if (board_screen_note_can_start()) {
-            board_voice_stream_t *stream = board_voice_stream_create();
+            board_voice_stream_t *stream = board_note_stream_create();
             const esp_err_t err = stream ? board_mic_begin_note(stream, submit_note_segment, post_recording) : ESP_ERR_NO_MEM;
             board_voice_stream_release(stream);
             if (err == ESP_OK) {
                 capture_active = note_active = true;
                 note_error[0] = 0;
+                memset(&note_upload, 0, sizeof(note_upload));
                 status("note-recording", NULL);
             } else {
                 status("recording-unavailable", esp_err_to_name(err));
@@ -1122,7 +1142,8 @@ static void process_line(const char *line)
     const cJSON *detail = cJSON_GetObjectItemCaseSensitive(frame, "detail");
 #if CONFIG_MAGEAI_DISPLAY_BOARD
     if (cJSON_IsString(type) && !strcmp(type->valuestring, "studio-config")) {
-        esp_err_t err = capture_active || studio_transcript_pending ? ESP_ERR_INVALID_STATE : board_studio_configure(frame);
+        esp_err_t err = note_active || capture_active || studio_transcript_pending ?
+            ESP_ERR_INVALID_STATE : board_studio_configure(frame);
         cJSON_Delete(frame);
         status(err == ESP_OK ? "studio-configured" : "studio-config-error", esp_err_to_name(err));
         if (err == ESP_OK) {
@@ -1132,7 +1153,7 @@ static void process_line(const char *line)
         return;
     }
     if (cJSON_IsString(type) && !strcmp(type->valuestring, "relay-config")) {
-        esp_err_t err = waiting_for || capture_active ? ESP_ERR_INVALID_STATE : board_relay_store(frame);
+        esp_err_t err = waiting_for || capture_active || note_active ? ESP_ERR_INVALID_STATE : board_relay_store(frame);
         cJSON_Delete(frame);
         status(err == ESP_OK ? "relay-configured" : "relay-config-error", esp_err_to_name(err));
         if (err == ESP_OK) {
@@ -1156,7 +1177,7 @@ static void process_line(const char *line)
         return;
     }
     if (cJSON_IsString(type) && strcmp(type->valuestring, "wifi-config") == 0) {
-        esp_err_t err = waiting_for || capture_active ? ESP_ERR_INVALID_STATE : board_wifi_store(frame);
+        esp_err_t err = waiting_for || capture_active || note_active ? ESP_ERR_INVALID_STATE : board_wifi_store(frame);
         cJSON_Delete(frame);
         status(err == ESP_OK ? "wifi-configured" : "wifi-error", esp_err_to_name(err));
         if (err == ESP_OK) {
@@ -1349,6 +1370,7 @@ static void clear_workstation(void)
 {
     workstation_cleared = board_wifi_unpaired();
     if (waiting_wifi_send) board_wifi_close_send(waiting_for, NULL);
+    if (waiting_choice) board_wifi_cancel_choice(waiting_for);
     waiting_for = 0;
     clear_receipt();
     waiting_wifi = waiting_wifi_poll = waiting_wifi_send = waiting_usb_send = waiting_view = false;
@@ -1449,7 +1471,9 @@ static void handle_wifi_result(wifi_result_t result)
         }
         monitor_session(waiting_session);
     } else if (!strcmp(result.action, "choice")) {
-        if (!refresh) status(result.data ? "choice-submitted" : "choice-rejected", NULL);
+        board_wifi_cancel_choice(result.seq);
+        if (!refresh) status(result.delivery_unknown ? "choice-unconfirmed" :
+            result.data ? "choice-submitted" : "choice-rejected", result.error);
         monitor_session(waiting_session);
     }
     if (!strcmp(result.action, "history") && showing_history && !strcmp(waiting_session, session) &&
@@ -1514,9 +1538,11 @@ static void expire_request(void)
     const uint32_t expired = waiting_for;
     char id[REQUEST_ID_CAPACITY];
     const bool sent = waiting_wifi_send && board_wifi_close_send(expired, id);
+    const bool choice_cancelled = waiting_choice && board_wifi_cancel_choice(expired);
     waiting_for = 0;
     release_audio();
-    status("link-timeout", waiting_wifi_send && !sent ? "Send expired before dispatch" :
+    status("link-timeout", choice_cancelled ? "Choice expired before dispatch" :
+        waiting_wifi_send && !sent ? "Send expired before dispatch" :
         waiting_mutation ? "Delivery unknown. Refresh to check." :
         waiting_wifi ? "Wi-Fi host did not respond" : "USB host did not respond");
     if (waiting_usb_send) {
@@ -1530,7 +1556,11 @@ static void expire_request(void)
     }
     if (waiting_transcript) status("transcription-error", "转写超时，请重新录音。");
     if (waiting_stop) status("stop-rejected", "停止回执待核对。");
-    if (waiting_choice) status("choice-rejected", NULL);
+    if (waiting_choice || deferred_wifi_choice[0]) {
+        deferred_wifi_choice[0] = 0;
+        status(waiting_choice && !choice_cancelled ? "choice-unconfirmed" : "choice-rejected", NULL);
+        monitor_session(waiting_session);
+    }
     waiting_wifi = waiting_wifi_poll = waiting_wifi_send = false;
     waiting_transcript = waiting_stop = waiting_choice = false;
 }
@@ -1610,8 +1640,7 @@ static void poll_wifi(void)
         char next[sizeof(deferred_wifi_choice)];
         strcpy(next, deferred_wifi_choice);
         deferred_wifi_choice[0] = '\0';
-        command(next);
-        if (!waiting_for) status("choice-rejected", NULL);
+        screen_choice(next, deferred_choice_us);
     }
     TickType_t now = xTaskGetTickCount();
 #if CONFIG_MAGEAI_YIXING_Y2
@@ -1654,11 +1683,99 @@ static void poll_wifi(void)
 #endif
 }
 
-static void finish_note_if_ready(void)
+static void abort_note(const char *reason)
 {
-    if (!note_active || capture_active || atomic_load(&note_segments)) return;
-    note_active = false;
-    status(note_error[0] ? "note-interrupted" : "note-complete", note_error[0] ? note_error : NULL);
+    strlcpy(note_error, reason, sizeof(note_error));
+    note_upload.aborting = true;
+    if (note_upload.in_flight) {
+        atomic_store(&note_head(&note_buffer)->cancelled, true);
+        note_upload.in_flight = 0;
+    }
+    if (capture_active) {
+        board_mic_end();
+        status("note-finalizing", note_error);
+    }
+}
+
+// A failed head must never be overtaken by a later segment. Only the main
+// loop pops slots and updates the draft. A late result cannot match a new job.
+static void note_result(const studio_result_t *result)
+{
+    if (!note_active || !note_upload.in_flight || result->note_job != note_upload.in_flight) return;
+    note_upload.in_flight = 0;
+    const char *text = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(result->data, "transcript"));
+    const char *error = result->error;
+    if (text) {
+        if (!board_screen_note_append(text)) {
+            abort_note("note-space");
+            return;
+        }
+    } else {
+        board_voice_stream_t *head = note_head(&note_buffer);
+        if (!strcmp(error, "recording-too-short") && atomic_load(&head->finished) &&
+            head->complete && head->samples < 4000) {
+            note_pop(&note_buffer);
+            return;
+        }
+        const bool transient = !strcmp(error, "wifi-offline") || !strcmp(error, "voice-connect-failed") ||
+            !strcmp(error, "cloud-audio-interrupted") || !strcmp(error, "voice-response-interrupted") ||
+            !strcmp(error, "voice-busy") || !strcmp(error, "voice-service-unavailable") ||
+            !strcmp(error, "transcription-unavailable");
+        if (!transient) {
+            abort_note(error[0] ? error : "studio-unavailable");
+            return;
+        }
+        // The worker already retried briefly. Back off outside the worker so
+        // other Studio jobs can run. Unavailable Wi-Fi never consumes attempts.
+        if (note_upload.failures < 4) ++note_upload.failures;
+        note_upload.retry_us = esp_timer_get_time() + (500000LL << note_upload.failures);
+        return;
+    }
+    note_pop(&note_buffer);
+    note_upload.failures = 0;
+    note_upload.retry_us = 0;
+    if (!capture_active) note_upload.drain_until_us = esp_timer_get_time() + NOTE_DRAIN_US;
+}
+
+static void poll_note(void)
+{
+    if (!note_active) return;
+    const int64_t now = esp_timer_get_time();
+    board_voice_stream_t *head = note_head(&note_buffer);
+    if (head && !capture_active && !note_upload.aborting && now >= note_upload.drain_until_us)
+        abort_note("note-timeout");
+    if (note_upload.aborting) {
+        if (capture_active) return; // Wait for the producer to release its final stream.
+        while (note_head(&note_buffer)) note_pop(&note_buffer);
+        head = NULL;
+    }
+    if (!head && !capture_active) {
+        note_active = false;
+        status(note_error[0] ? "note-interrupted" : "note-complete", note_error[0] ? note_error : NULL);
+        return;
+    }
+    // A release just after a boundary may create an empty tail. Do not
+    // wait for connectivity to discover that there is nothing to transcribe.
+    if (head && !note_upload.in_flight && atomic_load(&head->finished) && head->complete && !head->samples) {
+        note_pop(&note_buffer);
+        return;
+    }
+    const bool online = board_wifi_online();
+    if (head && online && !note_upload.in_flight && now >= note_upload.retry_us) {
+        if (!board_studio_voice_configured()) {
+            abort_note("device-unauthorized");
+            return;
+        }
+        if (++next_note_job == 0) ++next_note_job;
+        if (board_studio_transcribe_note(head, next_note_job)) note_upload.in_flight = next_note_job;
+        else note_upload.retry_us = now + 250000;
+    }
+    const bool buffering = !online || note_upload.failures || note_count(&note_buffer) > 1 ||
+        (head && !note_upload.in_flight);
+    if (note_upload.buffering != buffering) {
+        note_upload.buffering = buffering;
+        status(buffering ? "note-buffering" : "note-resumed", NULL);
+    }
 }
 
 static void handle_recording(recording_result_t result)
@@ -1666,13 +1783,13 @@ static void handle_recording(recording_result_t result)
     capture_active = false;
     if (note_active) {
         if (!note_error[0] && result.error != ESP_OK) {
-            const char *reason = !board_wifi_online() ? "wifi-offline" :
-                result.error == ESP_ERR_TIMEOUT ? "voice-queue-full" :
+            const char *reason = result.error == ESP_ERR_TIMEOUT ? "note-buffer-full" :
                 result.error == ESP_ERR_NO_MEM ? "out-of-memory" : "recording-error";
             strlcpy(note_error, reason, sizeof(note_error));
         }
-        if (atomic_load(&note_segments)) status("note-finalizing", NULL);
-        finish_note_if_ready();
+        note_upload.drain_until_us = esp_timer_get_time() + NOTE_DRAIN_US;
+        status("note-finalizing", note_error);
+        poll_note();
         return;
     }
     if (result.streamed) {
@@ -1743,16 +1860,8 @@ static void poll_studio(void)
             result.data = NULL;
         } else status("studio-clock-unavailable", NULL);
     } else if (result.kind == STUDIO_NOTE) {
-        atomic_fetch_sub(&note_segments, 1);
         speech_metrics(&result, "studio-note-metrics");
-        const cJSON *text = cJSON_GetObjectItemCaseSensitive(result.data, "transcript");
-        const bool append_failed = cJSON_IsString(text) && !board_screen_note_append(text->valuestring);
-        if (append_failed || (!result.data && strcmp(result.error, "recording-too-short"))) {
-            if (!note_error[0]) strlcpy(note_error, append_failed ? "note-space" : result.error, sizeof(note_error));
-            board_mic_end();
-            if (capture_active) status("note-finalizing", NULL);
-        }
-        finish_note_if_ready();
+        note_result(&result);
     } else if (result.kind != STUDIO_VOICE) {
         board_screen_studio_result(&result);
     } else {
@@ -1876,6 +1985,7 @@ void app_main(void)
 #if CONFIG_MAGEAI_DISPLAY_BOARD
         poll_wifi();
         poll_studio();
+        poll_note();
         board_app_import_poll();
 #if CONFIG_MAGEAI_OTA_UPDATES
         const mageai_ota_status_t ota = mageai_ota_status();
@@ -1901,6 +2011,8 @@ void app_main(void)
             }
             if (!strcmp(screen_command.line, "agent-refresh")) {
                 board_screen_status("agent-refresh", refresh_agent_list());
+            } else if (!strncmp(screen_command.line, "choice ", 7)) {
+                screen_choice(screen_command.line + 7, screen_command.at_us);
             } else if (!strncmp(screen_command.line, "retry-session ", 14)) {
                 retry_session(screen_command.line + 14);
             } else if (!strncmp(screen_command.line, "read-more ", 10)) {

@@ -24,5 +24,6 @@ typedef struct board_voice_stream {
 } board_voice_stream_t;
 
 board_voice_stream_t *board_voice_stream_create(void);
+board_voice_stream_t *board_note_stream_create(void);
 void board_voice_stream_retain(board_voice_stream_t *stream);
 void board_voice_stream_release(board_voice_stream_t *stream);

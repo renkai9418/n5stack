@@ -1,4 +1,5 @@
 #include "es3c40p.h"
+#include "note_buffer.h"
 
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -53,6 +54,14 @@ void board_voice_stream_retain(board_voice_stream_t *stream)
 void board_voice_stream_release(board_voice_stream_t *stream)
 {
     if (stream && atomic_fetch_sub(&stream->owners, 1) == 1) free(stream);
+}
+
+board_voice_stream_t *board_note_stream_create(void)
+{
+    // Both display boards share PSRAM with LVGL, TLS, codec and text drafts.
+    if (heap_caps_get_free_size(MALLOC_CAP_SPIRAM) < NOTE_RESERVE_BYTES + sizeof(board_voice_stream_t))
+        return NULL;
+    return board_voice_stream_create();
 }
 
 esp_err_t board_mic_init(i2c_master_bus_handle_t i2c)
@@ -245,7 +254,7 @@ static esp_err_t record_streams(board_voice_stream_t *stream, board_voice_segmen
         atomic_store(&stream->finished, true);
         board_voice_stream_release(stream);
         if (!submit || result != ESP_OK || cancelled || atomic_load(&released) || total >= NOTE_MAX_SAMPLES) break;
-        stream = board_voice_stream_create();
+        stream = board_note_stream_create();
         if (!stream) {
             result = ESP_ERR_NO_MEM;
             break;

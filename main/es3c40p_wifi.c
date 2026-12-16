@@ -1,5 +1,6 @@
 #include "es3c40p_wifi.h"
 #include "agent_link_session.h"
+#include "agent_link_choice.h"
 #include "es3c40p_portal.h"
 #include "es3c40p_relay.h"
 #if CONFIG_MAGEAI_OTA_UPDATES
@@ -47,6 +48,7 @@ typedef struct {
     char action[16];
     char session[33];
     char text[DRAFT_LIMIT];
+    int64_t choice_deadline_us;
     uint8_t *pcm;
     size_t bytes;
     board_voice_stream_t *stream;
@@ -77,6 +79,8 @@ static char previous_request[REQUEST_ID_CAPACITY];
 static portMUX_TYPE send_lock = portMUX_INITIALIZER_UNLOCKED;
 static send_gate_t send_gate;
 static atomic_bool workstation_unpaired;
+static choice_guard_t choices;
+static atomic_uint choice_seq;
 
 static struct {
     char session[33];
@@ -409,6 +413,11 @@ static cJSON *history(const char *session, wifi_result_t *result)
         return NULL;
     }
     if (!snapshot && session_denied(result->error)) session_context.session[0] = 0;
+    const char *state = field(cJSON_GetObjectItemCaseSensitive(snapshot, "turn"), "state");
+    const char *id = field(cJSON_GetObjectItemCaseSensitive(snapshot, "session"), "id");
+    choice_observe(&choices, cJSON_GetObjectItemCaseSensitive(snapshot, "choice"), state,
+        id && !strcmp(id, session_context.session) ? session_context.session : "",
+        session_context.turn, session_context.fence, session_context.server_ms);
     return snapshot;
 }
 
@@ -491,6 +500,60 @@ static cJSON *mutate(const wifi_job_t *job, wifi_result_t *result)
     return reply;
 }
 
+static cJSON *submit_choice_job(const wifi_job_t *job, wifi_result_t *result)
+{
+    // A quiet history poll can finish between review and dispatch. Re-read
+    // even with a fresh write fence and compare the complete reviewed choice.
+    if (!choice_answer(&choices, job->session, job->text, BOARD_ANSWER_MAX_BYTES)) {
+        strlcpy(result->error, "choice-expired", sizeof(result->error));
+        return NULL;
+    }
+    cJSON *snapshot = history(job->session, result);
+    if (!snapshot) return NULL;
+    cJSON_Delete(snapshot);
+    const char *answer = choice_answer(&choices, job->session, job->text, BOARD_ANSWER_MAX_BYTES);
+    if (!answer) {
+        strlcpy(result->error, "choice-expired", sizeof(result->error));
+        return NULL;
+    }
+    cJSON *request = cJSON_CreateObject();
+    const bool complete = request && cJSON_AddNumberToObject(request, "fence", choices.fence) &&
+        cJSON_AddStringToObject(request, "choiceId", choice_string(choices.shown, "id")) &&
+        (*answer == 't' ? cJSON_AddStringToObject(request, "text", answer + 1) :
+            cJSON_AddNumberToObject(request, "option", *answer == 'a' ? 0 : *answer - '0'));
+    char *payload = complete ? cJSON_PrintUnformatted(request) : NULL;
+    cJSON_Delete(request);
+    if (!payload) {
+        strlcpy(result->error, "Out of memory", sizeof(result->error));
+        return NULL;
+    }
+    char path[70];
+    snprintf(path, sizeof(path), "/sessions/%s/choice", job->session);
+    // A timeout that wins this exchange prevents a late POST. Once sent,
+    // /choice has no requestId receipt API, so never replay it on refresh.
+    unsigned seq = job->seq;
+    if (esp_timer_get_time() >= job->choice_deadline_us ||
+        !atomic_compare_exchange_strong(&choice_seq, &seq, 0)) {
+        cJSON_free(payload);
+        strlcpy(result->error, "choice-expired", sizeof(result->error));
+        return NULL;
+    }
+    cJSON *reply = call_mutation(path, payload, result);
+    cJSON_free(payload);
+    if (reply) {
+        const cJSON *accepted = cJSON_GetObjectItemCaseSensitive(reply, "accepted");
+        if (cJSON_GetArraySize(reply) != 1 || !cJSON_IsTrue(accepted)) {
+            result->delivery_unknown = cJSON_GetArraySize(reply) != 1 || !cJSON_IsFalse(accepted);
+            strlcpy(result->error, "Invalid choice receipt", sizeof(result->error));
+            cJSON_Delete(reply);
+            reply = NULL;
+        }
+    }
+    if (reply || result->delivery_unknown) choice_dispatched(&choices);
+    else choice_forget(&choices); // Definitive rejection requires a fresh review.
+    return reply;
+}
+
 static cJSON *process_job(const wifi_job_t *job, wifi_result_t *result)
 {
     if (board_wifi_unpaired()) {
@@ -531,32 +594,7 @@ static cJSON *process_job(const wifi_job_t *job, wifi_result_t *result)
         }
         return history_data;
     }
-    if (!strcmp(job->action, "choice")) {
-        const size_t length = strlen(job->text);
-        const bool written = length > 26 && job->text[25] == 't';
-        if (length < 26 || job->text[24] != ':' || strspn(job->text, "0123456789abcdef") != 24 ||
-            (written ? length - 26 > BOARD_ANSWER_MAX_BYTES :
-             length != 26 || job->text[25] < '0' || job->text[25] > '2')) {
-            snprintf(result->error, sizeof(result->error), "Invalid choice");
-            return NULL;
-        }
-        if (!ensure_session_context(job->session, false, result)) return NULL;
-        char id[25];
-        memcpy(id, job->text, 24);
-        id[24] = '\0';
-        cJSON *request = cJSON_CreateObject();
-        cJSON_AddNumberToObject(request, "fence", session_context.fence);
-        cJSON_AddStringToObject(request, "choiceId", id);
-        if (written) cJSON_AddStringToObject(request, "text", job->text + 26);
-        else cJSON_AddNumberToObject(request, "option", job->text[25] - '0');
-        char *payload = cJSON_PrintUnformatted(request);
-        cJSON_Delete(request);
-        if (!payload) return NULL;
-        snprintf(path, sizeof(path), "/sessions/%s/choice", job->session);
-        cJSON *reply = call_mutation(path, payload, result);
-        cJSON_free(payload);
-        return reply;
-    }
+    if (!strcmp(job->action, "choice")) return submit_choice_job(job, result);
     if (!strcmp(job->action, "transcribe")) {
         if (job->stream) {
             return board_relay_call("/transcribe", NULL, 0, NULL, false, result, job->stream);
@@ -591,6 +629,7 @@ static void network_task(void *arg)
 #endif
         if (!board_wifi_online()) {
             session_context.session[0] = 0;
+            choice_forget(&choices);
             if (board_relay_connected()) board_relay_disconnect();
         }
         TickType_t now = xTaskGetTickCount();
@@ -930,6 +969,11 @@ bool board_wifi_unpaired(void)
     return atomic_load(&workstation_unpaired);
 }
 
+bool board_wifi_cancel_choice(unsigned seq)
+{
+    return atomic_compare_exchange_strong(&choice_seq, &seq, 0);
+}
+
 bool board_wifi_close_send(uint32_t seq, char request_id[REQUEST_ID_CAPACITY])
 {
     portENTER_CRITICAL(&send_lock);
@@ -983,6 +1027,11 @@ bool board_wifi_submit(uint32_t seq, const char *action, const char *session, co
     job->bytes = bytes;
     job->stream = stream;
     if (stream) board_voice_stream_retain(stream);
+    const bool choosing = !strcmp(action, "choice");
+    if (choosing) {
+        job->choice_deadline_us = esp_timer_get_time() + 15000000;
+        atomic_store(&choice_seq, seq);
+    }
     const bool sending = !strcmp(action, "send");
     if (sending) {
         portENTER_CRITICAL(&send_lock);
@@ -992,6 +1041,7 @@ bool board_wifi_submit(uint32_t seq, const char *action, const char *session, co
     if (xQueueSend(jobs, &job, 0) == pdTRUE) {
         return true;
     }
+    if (choosing) board_wifi_cancel_choice(seq);
     if (sending) board_wifi_close_send(seq, NULL);
     board_voice_stream_release(stream);
     free(job);
