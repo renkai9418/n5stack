@@ -26,7 +26,9 @@ static bool cached_chat_active, cached_chat_title_is_placeholder, chat_title_is_
 static session_access_t cached_chat_access;
 static cJSON *chat_cache, *home_cache, *visible_items;
 static char displayed_turn[48], displayed_reason[160], reading_id[128];
-static lv_obj_t *state_label, *chat_title;
+static lv_obj_t *state_label, *chat_title, *draft_label;
+static bool draft_visible, redo_armed;
+static char unconfirmed_session_id[33];
 #define lvgl_port_lock(x) true
 #define lvgl_port_unlock() ((void)0)
 #define show_composer() ((void)0)
@@ -145,6 +147,60 @@ static void test_stop_and_revoke(void)
     lv_obj_delete(state_label);
 }
 
+static void test_draft_gestures(void)
+{
+    lv_obj_t *send = lv_button_create(chat_state);
+    lv_obj_t *discard = lv_button_create(chat_state);
+    lv_obj_add_event_cb(send, on_draft_action, LV_EVENT_ALL, (void *)1);
+    lv_obj_add_event_cb(discard, on_draft_action, LV_EVENT_ALL, NULL);
+    draft_label = lv_label_create(chat_state);
+    lv_label_set_text(draft_label, "draft");
+    draft_visible = true;
+    visible_view = VIEW_HISTORY;
+    shell_page = SHELL_AGENT;
+    strcpy(visible_session_id, "a");
+    turn_access = SESSION_WRITABLE;
+    turn_active = waiting_history = false;
+    posts = 0;
+    lv_obj_send_event(send, LV_EVENT_PRESSED, NULL);
+    invalidate_draft_action(); // replacement, even with identical text
+    click(send);
+    lv_obj_send_event(send, LV_EVENT_PRESSED, NULL);
+    lv_obj_send_event(send, LV_EVENT_PRESS_LOST, NULL);
+    click(send);
+    assert(!posts);
+    lv_obj_send_event(send, LV_EVENT_PRESSED, NULL);
+    click(send);
+    lv_obj_send_event(discard, LV_EVENT_PRESSED, NULL);
+    click(discard);
+    assert(posts == 1 && !strncmp(posted, "confirm ", 8));
+    unsigned ticket = atoi(posted + 8);
+    assert(!board_screen_draft_action(ticket, "a", "replacement", true, false));
+    lv_obj_send_event(send, LV_EVENT_PRESSED, NULL);
+    click(send);
+    assert(posts == 2 && board_screen_draft_action(ticket, "a", "draft", true, false));
+    assert(!board_screen_draft_action(ticket, "a", "draft", true, false));
+    send_pending = true;
+    assert(board_screen_draft_action(ticket, "a", "draft", true, true));
+    assert(!board_screen_draft_action(ticket, "b", "draft", true, true));
+    screen_awake = false;
+    assert(!board_screen_draft_action(ticket, "a", "draft", true, true));
+    invalidate_draft_action();
+    screen_awake = true;
+    assert(!board_screen_draft_action(ticket, "a", "draft", true, true));
+    send_pending = false;
+    turn_access = SESSION_READ_ONLY;
+    lv_obj_send_event(send, LV_EVENT_PRESSED, NULL);
+    click(send);
+    lv_obj_send_event(discard, LV_EVENT_PRESSED, NULL);
+    click(discard);
+    assert(posts == 3 && !strncmp(posted, "discard ", 8));
+    assert(board_screen_draft_action(atoi(posted + 8), "a", "draft", false, false));
+    turn_access = SESSION_WRITABLE;
+    draft_visible = false;
+    posts = 0;
+}
+
 static void test_app_preview(void)
 {
     lv_obj_t *content = column(lv_screen_active(), 4);
@@ -185,6 +241,7 @@ int main(int argc, char **argv)
     choice_expand = lv_label_create(chat_state);
     setup();
     test_stop_and_revoke();
+    test_draft_gestures();
     test_app_preview();
     show("Allow forever", "approval");
     assert(!choice_entry && lv_obj_get_child_count(choice_panel) == 1);

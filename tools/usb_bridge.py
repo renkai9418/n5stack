@@ -45,6 +45,7 @@ class Workstation:
         self.headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
         self.last_send = {}
         self.last_turn = {}
+        self.last_fence = {}
 
     def call(self, path, body=None, *, prefix="/v1/sessions"):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=35)
@@ -83,6 +84,7 @@ class Workstation:
             if not isinstance(listing.get("sessions"), list):
                 raise RuntimeError("invalid-workstation-reply")
             self.last_turn.clear()
+            self.last_fence.clear()
             return listing
         if not isinstance(session, str) or not SESSION_ID.fullmatch(session):
             raise ValueError("invalid-session")
@@ -91,6 +93,8 @@ class Workstation:
             history = self.call(f"/{session}/history")
             if "session" in history and (not isinstance(history["session"], dict) or history["session"].get("id") != session):
                 raise RuntimeError("invalid-workstation-reply")
+            if type(history.get("fence")) is int:
+                self.last_fence[session] = history["fence"]
             target = stop_target(history.get("turn"))
             if target:
                 self.last_turn[session] = target
@@ -111,7 +115,9 @@ class Workstation:
                 raise RuntimeError("turn-changed")
         started = time.monotonic()
         try:
-            history = self.call(f"/{session}/history")
+            # Relay's compact history echoes the session ID. Full history omits it.
+            suffix = "?compact=1" if action == "send" else ""
+            history = self.call(f"/{session}/history{suffix}")
         except (OSError, http.client.HTTPException, RuntimeError, ValueError) as error:
             # No POST has been attempted. A failed preflight cannot lose a receipt.
             if action == "send" and str(error) not in (
@@ -125,8 +131,17 @@ class Workstation:
         turn = history.get("turn")
         state = turn.get("state") if isinstance(turn, dict) else None
         fence = history.get("fence")
+        if state in ("busy", "read-only", "read-only-history", "session-unavailable"):
+            raise RuntimeError(state)
         if type(fence) is not int or not 0 <= fence < 2**53:
-            raise RuntimeError(state if state in ("busy", "read-only", "read-only-history") else "session-not-writable")
+            raise RuntimeError("send-rejected" if action == "send" else "session-not-writable")
+        if action == "send":
+            if meta is None or state not in ("idle", "completed", "cancelled", "failed"):
+                raise RuntimeError("send-rejected")
+            if self.last_fence.get(session, fence) != fence:
+                raise RuntimeError("stale-workstation")
+            if time.monotonic() - started >= 15:
+                raise RuntimeError("send-rejected")
         request_id = f"{time.time_ns() // 1_000_000}-{uuid.uuid4().hex}"
         body = {"fence": fence, "requestId": request_id}
         if action != "send":

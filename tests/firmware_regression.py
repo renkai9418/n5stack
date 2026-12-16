@@ -67,6 +67,10 @@ def main():
             for params in runs:
                 subprocess.run([out / name, *params], check=True)
 
+        test("page_sync", function(screen, "void board_screen_schedule_page_sync(")
+             + function(screen, "const char *board_screen_take_page_sync(")
+             + function(app, "static void retry_session(")
+             + function(app, "static void poll_wifi("))
         imports = (MAIN / "mageai_app_import.c").read_text()
         test("import_network", section(imports, "#define APP_IMPORT_PORT", "extern const char import_page")
              + section(imports, "static httpd_handle_t server;", "static esp_err_t page(")
@@ -101,7 +105,8 @@ def main():
              + section(wifi, "static struct {\n    char session[33];", "static bool copy_field(")
              + section(wifi, "#define WORKSTATION_URL_CAPACITY", "static cJSON *call(")
              + "static cJSON *call(const char *, const void *, size_t, const char *, bool, wifi_result_t *);\n"
-             + section(wifi, "static bool remember_session_context(", "static void network_task("))
+             + section(wifi, "static bool remember_session_context(", "static void network_task(")
+             + function(app, "static send_outcome_t delivery_outcome("))
         test("usb_receipt", function(app, "static void clear_receipt(void)")
              + function(app, "static void send_unconfirmed(uint32_t seq, const char *request_id)\n{")
              + function(app, "static void resolve_delivery(send_outcome_t outcome)\n{")
@@ -124,7 +129,9 @@ def main():
              + "static void confirm(void) {\n"
              + section(app.split('} else if (strcmp(line, "confirm") == 0) {')[1],
                        "#if CONFIG_MAGEAI_DISPLAY_BOARD", "#if CONFIG_MAGEAI_DISPLAY_BOARD\n#if CONFIG_MAGEAI_OTA_UPDATES")
-             + "}\n")
+             + "}\n"
+             + function(app, "static void screen_draft_action(")
+             + function(app, "static void resume_deferred_confirm("))
         test("note_upload", section(studio, "typedef enum", "esp_err_t board_studio_init")
              + section(audio, "#define NOTE_SEGMENT_BYTES", "#if CONFIG_MAGEAI_YIXING_Y2")
              + section(audio, "board_voice_stream_t *board_voice_stream_create(", "esp_err_t board_mic_init(")
@@ -135,7 +142,8 @@ def main():
              + section(app, "static void handle_recording(", "    if (result.streamed)") + "}\n")
         if args.ui or args.lvgl:
             lvgl = args.lvgl or build_lvgl(out)
-            handlers = (section(screen, "static lv_obj_t *choice_panel;", "static lv_obj_t *wifi_setup_panel;")
+            handlers = (section(screen, "static unsigned draft_ticket =", "static void set_screen_awake(")
+                        + section(screen, "static lv_obj_t *choice_panel;", "static lv_obj_t *wifi_setup_panel;")
                         + section(screen, "enum {\n    PAPER =", "typedef enum {\n    SHELL_HOME")
                         + section(screen, "static lv_obj_t *plain(", "static void draw_qr(")
                         + section(screen, "static lv_obj_t *column(", "static void show_composer(")

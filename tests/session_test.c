@@ -32,6 +32,7 @@ static const char *reply;
 static unsigned read_count, posts;
 static char url[WORKSTATION_URL_CAPACITY];
 static bool close_during_read, lose_reply;
+static int64_t read_delay;
 
 static cJSON *call(const char *path, const void *body, size_t size, const char *type,
                    bool mutation, wifi_result_t *result)
@@ -39,12 +40,21 @@ static cJSON *call(const char *path, const void *body, size_t size, const char *
     assert(workstation_url(url, path));
     if (!mutation) {
         ++read_count;
+        now += read_delay;
         if (close_during_read) send_close(&send_gate, 17, NULL);
         if (!reply) {
             strcpy(result->error, "session-unavailable");
             return NULL;
         }
         return cJSON_Parse(reply);
+    }
+    if (!strcmp(path, "/sessions/" SID "/send")) {
+        ++posts;
+        cJSON *payload = cJSON_Parse(body);
+        assert(!strcmp(field(payload, "text"), "QA"));
+        assert(operation_id_valid(field(payload, "requestId")));
+        cJSON_AddStringToObject(payload, "state", "accepted");
+        return payload;
     }
     assert(!strcmp(path, "/sessions/" SID "/cancel"));
     cJSON *payload = cJSON_Parse(body);
@@ -148,11 +158,51 @@ static void page_cases(void)
     assert(!process_job(&job, &result));
 }
 
+static void send_cases(void)
+{
+    const char *blocked[] = {
+        SNAPSHOT("running", "new"), SNAPSHOT("cancelling", "new"),
+        SNAPSHOT("waiting-on-workstation", "new"), SNAPSHOT("waiting-for-input", "new"),
+        SNAPSHOT("busy", ""), SNAPSHOT("read-only", ""), SNAPSHOT("unknown", ""),
+        "{\"turn\":{\"state\":\"idle\"},\"fence\":7,\"serverTime\":1750000000000}",
+        "{\"session\":{\"id\":\"B\"},\"turn\":{\"state\":\"idle\"},\"fence\":7,\"serverTime\":1750000000000}",
+        "{\"session\":{\"id\":\"" SID "\"},\"turn\":{\"state\":\"idle\"},\"fence\":8,\"serverTime\":1750000000000}",
+        NULL, SNAPSHOT("idle", "")
+    };
+    now = 1;
+    lose_reply = close_during_read = false;
+    wifi_job_t job = {.session=SID, .action="send", .text="QA", .seq=42, .dispatch_deadline_us=99};
+    const unsigned before = posts;
+    for (unsigned i = 0; i < sizeof(blocked) / sizeof(*blocked); i++) {
+        wifi_result_t result = {0};
+        reply = SNAPSHOT("idle", "");
+        cJSON_Delete(history(SID, &result));
+        reply = blocked[i];
+        if (i + 1 == sizeof(blocked) / sizeof(*blocked)) read_delay = job.dispatch_deadline_us - now;
+        send_gate = (send_gate_t){.seq = job.seq};
+        cJSON_Delete(process_job(&job, &result));
+    }
+    wifi_result_t result = {.data = cJSON_Parse("{\"requestId\":\"test\",\"state\":\"accepted\",\"recorded\":false}")};
+    bool uncertain = delivery_outcome(&result, "test") == SEND_UNKNOWN;
+    cJSON_Delete(result.data);
+    printf("send guard: %u unexpected POSTs, conflicting receipt unknown=%d\n", posts-before, uncertain);
+    assert(posts == before && uncertain);
+    read_delay = 0;
+    now = 1;
+    result = (wifi_result_t){0};
+    send_gate = (send_gate_t){.seq = job.seq};
+    result.data = process_job(&job, &result);
+    assert(result.data && posts == before+1 && delivery_outcome(&result, result.request_id) == SEND_ACCEPTED);
+    cJSON_Delete(result.data);
+    assert(!process_job(&job, &result) && posts == before+1);
+}
+
 int main(void)
 {
     strcpy(settings.address, "192.168.100.100");
     settings.port = 65535;
     stop_cases();
     page_cases();
+    send_cases();
     puts("PASS turn-bound stop, expiry, duplicate, lost reply, history cursor, isolation and access loss");
 }

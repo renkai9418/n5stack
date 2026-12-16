@@ -447,14 +447,21 @@ static bool session_context_ready(const char *session)
 
 static bool ensure_session_context(const char *session, const char *stop_turn, wifi_result_t *result)
 {
-    if (!stop_turn && session_context_ready(session)) return true;
-    // A newer snapshot can invalidate a stop, but must never retarget it.
+    // A cached write grant cannot establish that the session is still idle.
+    // A fresh read may invalidate a gesture but must not retarget it to a new workstation.
+    const bool same_session = !strcmp(session_context.session, session);
+    const double previous_fence = session_context.fence;
     cJSON *snapshot = history(session, result);
     if (!snapshot) return false;
     const char *state = field(cJSON_GetObjectItemCaseSensitive(snapshot, "turn"), "state");
     const char *id = field(cJSON_GetObjectItemCaseSensitive(snapshot, "session"), "id");
     const char *error = NULL;
     if (!session_context_ready(session)) error = session_denied(state) ? state : "Session unavailable";
+    else if (!stop_turn && (!id || strcmp(id, session) ||
+             (same_session && previous_fence != session_context.fence))) {
+        session_context.session[0] = 0;
+        error = "stale-workstation";
+    } else if (!stop_turn && session_turn_active(state)) error = "busy";
     else if (stop_turn && !session_turn_active(state)) error = "no-active-turn";
     else if (stop_turn && (!id || strcmp(id, session) || !stop_turn[0] ||
                            strcmp(stop_turn, session_context.turn))) error = "turn-changed";
@@ -497,7 +504,7 @@ static cJSON *mutate(const wifi_job_t *job, wifi_result_t *result)
         snprintf(result->error, sizeof(result->error), "Out of memory");
         return NULL;
     }
-    const bool expired = !is_send && esp_timer_get_time() >= job->dispatch_deadline_us;
+    const bool expired = esp_timer_get_time() >= job->dispatch_deadline_us;
     portENTER_CRITICAL(&send_lock);
     const bool dispatch = !expired && send_publish(&send_gate, job->seq, id);
     portEXIT_CRITICAL(&send_lock);
@@ -1107,9 +1114,9 @@ bool board_wifi_submit(uint32_t seq, const char *action, const char *session, co
     if (stream) board_voice_stream_retain(stream);
     const bool choosing = !strcmp(action, "choice");
     const bool stopping = !strcmp(action, "cancel");
-    if (choosing || stopping) job->dispatch_deadline_us = esp_timer_get_time() + 15000000;
-    if (choosing) atomic_store(&choice_seq, seq);
     const bool sending = stopping || !strcmp(action, "send");
+    if (choosing || sending) job->dispatch_deadline_us = esp_timer_get_time() + 15000000;
+    if (choosing) atomic_store(&choice_seq, seq);
     if (sending) {
         portENTER_CRITICAL(&send_lock);
         send_gate = (send_gate_t){.seq = seq};

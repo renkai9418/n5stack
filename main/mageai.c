@@ -113,6 +113,8 @@ static bool waiting_stop;
 static bool waiting_choice;
 static bool waiting_wifi_poll;
 static const char *deferred_wifi_command;
+static unsigned deferred_confirm_ticket;
+static int64_t deferred_confirm_us;
 static unsigned deferred_stop_ticket;
 static int64_t deferred_stop_us;
 static char deferred_wifi_session[SESSION_ID_LENGTH + 6];
@@ -121,6 +123,9 @@ static char deferred_wifi_choice[CHOICE_COMMAND_CAPACITY];
 static int64_t deferred_choice_us;
 static bool answer_recording;
 static bool last_wifi_online;
+#if CONFIG_MAGEAI_YIXING_Y2
+static bool usb_ready;
+#endif
 static bool showing_history;
 static bool waiting_view;
 static bool waiting_list;
@@ -507,7 +512,8 @@ static bool pairing_active(void)
 static void retry_session(const char *id)
 {
     if (!showing_history || strcmp(session, id)) return;
-    if (!waiting_for && !capture_active && !studio_transcript_pending && !pairing_active() &&
+    if (board_screen_is_awake() && board_screen_agent_visible() &&
+        !waiting_for && !capture_active && !studio_transcript_pending && !pairing_active() &&
         !deferred_wifi_session[0] && !deferred_wifi_command && !deferred_wifi_choice[0] &&
         request_audio("history", NULL, NULL, 0, true, NULL)) {
         last_poll = xTaskGetTickCount();
@@ -888,6 +894,8 @@ static void command(const char *line)
         if (draft[0] && waiting_for && waiting_wifi_poll) {
             if (!deferred_wifi_command && !capture_active && !studio_transcript_pending) {
                 deferred_wifi_command = "confirm";
+                deferred_confirm_ticket = 0; // Plain serial confirmation has no touch ticket.
+                deferred_confirm_us = esp_timer_get_time();
                 status("send-pending", NULL);
             }
             return;
@@ -1135,6 +1143,9 @@ static void command(const char *line)
             status("busy", "请先松开录音按钮。");
             return;
         }
+#if CONFIG_MAGEAI_YIXING_Y2
+        usb_ready = false;
+#endif
         release_audio();
         waiting_transcript = false;
         if (waiting_usb_send) {
@@ -1153,6 +1164,36 @@ static void command(const char *line)
 }
 
 #if CONFIG_MAGEAI_DISPLAY_BOARD
+static void screen_draft_action(bool send, unsigned ticket, int64_t tapped_us)
+{
+    // Consume the queued gesture even when expired so the controls unlock.
+    if (!board_screen_draft_action(ticket, session, draft, send, false) ||
+        esp_timer_get_time() - tapped_us >= 10000000) {
+        board_screen_status("draft-review-required", NULL);
+        return;
+    }
+    if (deferred_wifi_command) {
+        status("busy", NULL);
+        return;
+    }
+    command(send ? "confirm" : "discard");
+    if (send && deferred_wifi_command && !strcmp(deferred_wifi_command, "confirm")) {
+        deferred_confirm_ticket = ticket;
+        deferred_confirm_us = tapped_us;
+    }
+}
+
+static void resume_deferred_confirm(void)
+{
+    const unsigned ticket = deferred_confirm_ticket;
+    deferred_confirm_ticket = 0;
+    if (esp_timer_get_time() - deferred_confirm_us < 10000000 &&
+        (!ticket || board_screen_draft_action(ticket, session, draft, true, true))) {
+        command("confirm");
+    }
+    if (!waiting_for && draft[0]) status("send-rejected", NULL);
+}
+
 static void send_audio_chunk(const cJSON *offset)
 {
     if (!audio_pcm || !cJSON_IsNumber(offset) || offset->valuedouble != audio_offset) {
@@ -1296,6 +1337,10 @@ static void process_line(const char *line)
             cJSON_Delete(frame);
             return;
         }
+#if CONFIG_MAGEAI_YIXING_Y2
+        // Never start USB polling just because a power cable is attached.
+        if (waiting_view && cJSON_IsString(detail) && !strcmp(detail->valuestring, "ok")) usb_ready = true;
+#endif
         finish_usb_request(cJSON_GetStringValue(detail));
 #endif
         waiting_for = 0;
@@ -1483,6 +1528,8 @@ static send_outcome_t delivery_outcome(const wifi_result_t *result, const char *
     const cJSON *state = cJSON_GetObjectItemCaseSensitive(result->data, "state");
     if (result->delivery_unknown) return SEND_UNKNOWN;
     if (!result->data) return SEND_FAILED;
+    const cJSON *recorded = cJSON_GetObjectItemCaseSensitive(result->data, "recorded");
+    if (recorded && !cJSON_IsTrue(recorded)) return SEND_UNKNOWN;
     return send_outcome(expected, cJSON_GetStringValue(request_id), cJSON_GetStringValue(state));
 }
 
@@ -1643,6 +1690,9 @@ static void handle_wifi_result(wifi_result_t result)
 static void expire_request(void)
 {
     const uint32_t expired = waiting_for;
+#if CONFIG_MAGEAI_YIXING_Y2
+    if (!waiting_wifi) usb_ready = false;
+#endif
     char id[REQUEST_ID_CAPACITY];
     const bool sent = waiting_wifi_send && board_wifi_close_send(expired, id);
     const bool choice_cancelled = waiting_choice && board_wifi_cancel_choice(expired);
@@ -1712,6 +1762,17 @@ static void poll_wifi(void)
         if (event) status(event, message);
         return;
     }
+#if CONFIG_MAGEAI_YIXING_Y2
+    static int64_t sync_retry_us;
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+    if (usb_ready && !usb_serial_jtag_is_connected()) usb_ready = false;
+#endif
+    if (!board_screen_is_awake()) {
+        // Wake-up selects the current page again. Still drain any in-flight response below.
+        deferred_wifi_session[0] = '\0';
+        sync_retry_us = 0;
+    }
+#endif
     // USB navigation can be deferred while a previous list/history request finishes too.
     if (!waiting_for && !capture_active && deferred_wifi_session[0]) {
         char next[sizeof(deferred_wifi_session)];
@@ -1731,8 +1792,7 @@ static void poll_wifi(void)
         monitor_history = false;
         request_audio("history", NULL, NULL, 0, true, NULL);
     }
-    if (!board_wifi_has_network()) return;
-    bool online = board_wifi_online();
+    const bool online = board_wifi_has_network() && board_wifi_online();
     if (online != last_wifi_online) {
         last_wifi_online = online;
         if (online) receipt_checks = 0;
@@ -1761,8 +1821,8 @@ static void poll_wifi(void)
         const char *next = deferred_wifi_command;
         deferred_wifi_command = NULL;
         if (!strcmp(next, "cancel")) screen_stop(deferred_stop_ticket, deferred_stop_us);
+        else if (!strcmp(next, "confirm")) resume_deferred_confirm();
         else command(next);
-        if (!waiting_for && !strcmp(next, "confirm") && draft[0]) status("send-rejected", NULL);
     }
     if (!waiting_for && deferred_wifi_choice[0]) {
         char next[sizeof(deferred_wifi_choice)];
@@ -1773,11 +1833,22 @@ static void poll_wifi(void)
     TickType_t now = xTaskGetTickCount();
 #if CONFIG_MAGEAI_YIXING_Y2
     if (!board_screen_is_awake()) return;
-    if (online && !waiting_for && !capture_active && !pairing_active()) {
+    const bool usb = usb_ready && !board_wifi_configured() && !board_wifi_unpaired();
+    if ((online || usb) && !waiting_for && !capture_active && !studio_transcript_pending && !pairing_active()) {
+        const bool retry = sync_retry_us && esp_timer_get_time() >= sync_retry_us;
+        if (retry) {
+            sync_retry_us = 0;
+            board_screen_schedule_page_sync();
+        }
         const char *action = board_screen_take_page_sync();
-        if (action && board_wifi_configured() && request_audio(action, NULL, NULL, 0, true, NULL)) {
-            last_poll = now;
-            return;
+        if (action && (usb || (online && board_wifi_configured()))) {
+            sync_retry_us = 0;
+            if (request_audio(action, NULL, NULL, 0, true, NULL)) {
+                last_poll = now;
+                return;
+            }
+            // Retry a full request queue once, reselecting the page instead of replaying a stale read.
+            if (!retry) sync_retry_us = esp_timer_get_time() + 1000000;
         }
     }
     if (!board_screen_agent_visible()) return;
@@ -2134,6 +2205,9 @@ void app_main(void)
             }
             if (!strcmp(screen_command.line, "agent-refresh")) {
                 board_screen_status("agent-refresh", refresh_agent_list());
+            } else if (!strncmp(screen_command.line, "confirm ", 8) || !strncmp(screen_command.line, "discard ", 8)) {
+                const unsigned ticket = strtoul(screen_command.line + 8, NULL, 10);
+                if (ticket) screen_draft_action(screen_command.line[0] == 'c', ticket, screen_command.at_us);
             } else if (!strncmp(screen_command.line, "stop ", 5)) {
                 const unsigned ticket = strtoul(screen_command.line + 5, NULL, 10);
                 if (ticket) screen_stop(ticket, screen_command.at_us);

@@ -83,6 +83,19 @@ static const struct { uint16_t seconds; const char *name; } idle_choices[] = {
 
 static void close_approval_confirmation(lv_event_t *event);
 
+// Draft actions refer to one uninterrupted review, even if the next draft has identical text.
+static unsigned draft_ticket = 1;
+static unsigned pressed_draft_ticket;
+static bool pressed_draft_send;
+static bool draft_action_queued;
+
+static void invalidate_draft_action(void)
+{
+    if (++draft_ticket == 0) ++draft_ticket;
+    pressed_draft_ticket = 0;
+    draft_action_queued = false;
+}
+
 static void set_screen_awake(bool awake)
 {
     if (awake && !screen_powered) return;
@@ -92,6 +105,7 @@ static void set_screen_awake(bool awake)
     if (!awake) {
         if (gpio_set_level(BACKLIGHT_PIN, 0) != ESP_OK) return;
         close_approval_confirmation(NULL);
+        invalidate_draft_action();
         lv_timer_pause(refresh);
     }
     const esp_err_t err = esp_lcd_panel_disp_on_off(lcd_panel, awake);
@@ -690,9 +704,10 @@ static void show_composer(void)
     sync_choice_sheet();
     disable_control(record_button, transcription_pending);
     const bool checking = unconfirmed_session_id[0] != '\0';
-    disable_control(send_button, !draft_visible || send_pending || checking || locked || turn_active || voice || redo_armed);
-    disable_control(discard_button, send_pending);
-    disable_control(redo_button, send_pending || checking || locked || turn_active || voice);
+    disable_control(send_button, !draft_visible || draft_action_queued || send_pending || checking ||
+        locked || turn_active || voice || redo_armed);
+    disable_control(discard_button, draft_action_queued || send_pending);
+    disable_control(redo_button, draft_action_queued || send_pending || checking || locked || turn_active || voice);
     disable_control(stop_button, stop_pending || !stop_turn[0]);
     const char *send_label = checking ? tr("待核对") : send_pending ? tr("发送中") : tr("发送");
     const char *stop_label = stop_pending ? tr("正在停止") : tr("停止");
@@ -743,6 +758,51 @@ static void on_stop(lv_event_t *event)
         stop_pending = true;
         show_composer();
     }
+}
+
+static bool draft_action_ready(bool send)
+{
+    if (!screen_awake || shell_page != SHELL_AGENT || visible_view != VIEW_HISTORY ||
+        !draft_visible || !visible_session_id[0] || recording_active || transcription_pending || redo_armed) return false;
+    // An inaccessible session still allows the user to discard its local copy.
+    return !send || (!waiting_history && turn_access == SESSION_WRITABLE && !turn_active &&
+        !unconfirmed_session_id[0] && !choice_pending);
+}
+
+static void on_draft_action(lv_event_t *event)
+{
+    const bool send = lv_event_get_user_data(event) != NULL;
+    const lv_event_code_t code = lv_event_get_code(event);
+    if (code == LV_EVENT_PRESSED) {
+        pressed_draft_send = send;
+        pressed_draft_ticket = !send_pending && !draft_action_queued && draft_action_ready(send) ? draft_ticket : 0;
+    } else if (code == LV_EVENT_PRESS_LOST) {
+        pressed_draft_ticket = 0;
+    } else if (code == LV_EVENT_CLICKED) {
+        const unsigned ticket = pressed_draft_ticket;
+        pressed_draft_ticket = 0;
+        if (ticket != draft_ticket || pressed_draft_send != send || send_pending ||
+            draft_action_queued || !draft_action_ready(send)) return;
+        char line[32];
+        snprintf(line, sizeof(line), "%s %u", send ? "confirm" : "discard", ticket);
+        draft_action_queued = post(line);
+        if (!draft_action_queued) show_toast("请稍等", "请稍后重试。", WARN_SOFT);
+        show_composer();
+    }
+}
+
+bool board_screen_draft_action(unsigned ticket, const char *session, const char *text, bool send, bool deferred)
+{
+    if (!state_label || !lvgl_port_lock(0)) return false;
+    const bool valid = ticket == draft_ticket && draft_action_ready(send) &&
+        (deferred ? send_pending : draft_action_queued && !send_pending) &&
+        !strcmp(session, visible_session_id) && text[0] && !strcmp(text, lv_label_get_text(draft_label));
+    if (!deferred && ticket == draft_ticket) {
+        draft_action_queued = false;
+        show_composer();
+    }
+    lvgl_port_unlock();
+    return valid;
 }
 
 static void on_action(lv_event_t *event)
@@ -2496,6 +2556,7 @@ static void show_shell(shell_page_t page)
         app_import_package = NULL;
         screen_activity_us = esp_timer_get_time();
     }
+    if (shell_page == SHELL_AGENT && page != SHELL_AGENT) invalidate_draft_action();
     shell_page = page;
     atomic_store(&agent_page_visible, page == SHELL_AGENT);
     sync_choice_sheet();
@@ -3158,7 +3219,7 @@ static void create_ui(void)
     lv_obj_set_style_pad_column(confirmation, 7, 0);
     discard_button = control(confirmation, PAPER, false);
     discard_text = label(discard_button, tr("放弃"), &font_body, DIM);
-    lv_obj_add_event_cb(discard_button, on_action, LV_EVENT_CLICKED, "discard");
+    lv_obj_add_event_cb(discard_button, on_draft_action, LV_EVENT_ALL, NULL);
     lv_obj_set_flex_grow(discard_button, 1);
     redo_button = button(confirmation, tr("重录"), "redo");
     redo_text = lv_obj_get_child(redo_button, 0);
@@ -3167,7 +3228,7 @@ static void create_ui(void)
     lv_obj_set_style_bg_color(send_button, lv_color_hex(0x7DC9AD), LV_STATE_PRESSED);
     label(send_button, LV_SYMBOL_UPLOAD, &lv_font_montserrat_14, PAPER);
     send_text = label(send_button, tr("发送"), &font_body, PAPER);
-    lv_obj_add_event_cb(send_button, on_action, LV_EVENT_CLICKED, "confirm");
+    lv_obj_add_event_cb(send_button, on_draft_action, LV_EVENT_ALL, (void *)1);
     lv_obj_set_flex_grow(send_button, 1);
     lv_obj_add_state(send_button, LV_STATE_DISABLED);
 
@@ -4134,6 +4195,7 @@ void board_screen_navigate(const char *session)
         cached_chat_access = turn_access;
     }
     visible_items = NULL;
+    invalidate_draft_action();
     visible_view = chat ? VIEW_HISTORY : VIEW_SESSIONS;
     strlcpy(visible_session_id, chat ? session : "", sizeof(visible_session_id));
     dismiss_toast();
@@ -4277,6 +4339,7 @@ static void session_unavailable(const char *id)
         if (listing) draw_items(list, false, 0, false);
     }
     if (visible_view != VIEW_HISTORY || strcmp(visible_session_id, id)) return;
+    invalidate_draft_action();
     reading_id[0] = 0;
     history_waiting = false;
     if (shell_page == SHELL_MESSAGE) show_shell(SHELL_AGENT);
@@ -4465,6 +4528,7 @@ void board_screen_pairing(const char *code)
 // Called under the LVGL lock only for a revoked binding, never for a lost connection.
 static void clear_workstation_view(void)
 {
+    invalidate_draft_action();
     reading_id[0] = 0;
     if (shell_page == SHELL_MESSAGE) show_shell(SHELL_AGENT);
     workstation_reachable = workstation_bound = false;
@@ -4645,6 +4709,7 @@ void board_screen_status(const char *status, const char *detail)
             set_turn_status(redo_armed ? "按住说话" : "确认草稿", DIM);
         }
     } else if (!strcmp(status, "draft-ready")) {
+        invalidate_draft_action();
         reset_voice_controls();
         draft_visible = true;
         lv_label_set_text(draft_label, detail ? detail : "");
@@ -4654,11 +4719,13 @@ void board_screen_status(const char *status, const char *detail)
         voice_presented_us = 0;
         voice_refresh_pending = shell_page == SHELL_AGENT;
     } else if (!strcmp(status, "send-unconfirmed")) {
+        invalidate_draft_action();
         strlcpy(unconfirmed_session_id, detail, sizeof(unconfirmed_session_id));
         send_pending = turn_active = false;
         show_unconfirmed_delivery();
         show_toast("发送结果未知", board_wifi_configured() ? "正在核对原回执。" : "请在工作站核对发送结果。", WARN_SOFT);
     } else if (!strcmp(status, "link-reset")) {
+        invalidate_draft_action();
         workstation_reachable = false;
         if (agent_refreshing) stop_agent_refresh(false);
         clear_pending_view();
@@ -4671,6 +4738,7 @@ void board_screen_status(const char *status, const char *detail)
             if (!show_unconfirmed_delivery()) set_turn_status("同步中", WARN);
         }
     } else if (!strcmp(status, "discarded") || !strcmp(status, "no-draft") || !strcmp(status, "submitted")) {
+        invalidate_draft_action();
         send_pending = false;
         draft_visible = false;
         if (visible_view == VIEW_SESSIONS) draw_items(visible_items, false, 0, false);
@@ -4706,6 +4774,10 @@ void board_screen_status(const char *status, const char *detail)
         stop_pending = turn_active = false;
         set_turn_status("任务已结束", DIM);
         show_toast("任务已结束", NULL, SOFT);
+    } else if (!strcmp(status, "draft-review-required")) {
+        if (screen_awake && shell_page == SHELL_AGENT && draft_visible) {
+            show_toast("请重新核对请求", NULL, WARN_SOFT);
+        }
     } else if (!strcmp(status, "send-rejected")) {
         send_pending = false;
         set_turn_status("发送未成功", WARN);
@@ -4764,6 +4836,7 @@ void board_screen_status(const char *status, const char *detail)
         show_toast("配网未能打开", tr("请稍后重试。"), WARN_SOFT);
     } else if ((!strcmp(status, "receipt-accepted") || !strcmp(status, "receipt-rejected")) &&
                detail && !strcmp(detail, unconfirmed_session_id)) {
+        invalidate_draft_action();
         unconfirmed_session_id[0] = '\0';
         if (!strcmp(status, "receipt-accepted")) {
             draft_visible = false;

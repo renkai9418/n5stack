@@ -46,8 +46,8 @@ class USBBridgeTest(unittest.TestCase):
         frame = dict(action="send", session=self.session, text="QA")
 
         def call(path, body=None):
-            if path.endswith("/history"):
-                return {"fence": 7}
+            if path.endswith("/history?compact=1"):
+                return {"fence": 7, "session": {"id": self.session}, "turn": {"state": "idle"}}
             if path.endswith("/send"):
                 raise TimeoutError()
             self.assertTrue(path.endswith("/receipt?requestId=" + workstation.last_send[self.session]))
@@ -58,7 +58,7 @@ class USBBridgeTest(unittest.TestCase):
             self.assertEqual(workstation.handle(frame)["state"], "accepted")
         self.assertEqual(workstation.call.call_count, 3)
         for reply in (dict(recorded=True, requestId="wrong", state="accepted"), dict(recorded=False, state="unknown")):
-            workstation.call = Mock(side_effect=[{"fence": 7}, TimeoutError(), reply])
+            workstation.call = Mock(side_effect=[{"fence": 7, "session": {"id": self.session}, "turn": {"state": "idle"}}, TimeoutError(), reply])
             with patch("builtins.print"), self.assertRaisesRegex(RuntimeError, "send-unconfirmed"):
                 workstation.handle(frame)
             self.assertEqual(workstation.call.call_count, 3)
@@ -68,12 +68,12 @@ class USBBridgeTest(unittest.TestCase):
         workstation.call = Mock(side_effect=TimeoutError())
         with self.assertRaisesRegex(RuntimeError, "send-rejected"):
             workstation.handle(dict(action="send", session=self.session, text="QA"))
-        workstation.call.assert_called_once_with(f"/{self.session}/history")
+        workstation.call.assert_called_once_with(f"/{self.session}/history?compact=1")
         self.assertNotIn(self.session, workstation.last_send)
 
     def test_wrong_send_response_does_not_confirm_delivery(self):
         workstation = usb_bridge.Workstation(1, "test")
-        workstation.call = Mock(side_effect=[{"fence": 7}, {"requestId": "wrong", "state": "accepted"}])
+        workstation.call = Mock(side_effect=[{"fence": 7, "session": {"id": self.session}, "turn": {"state": "idle"}}, {"requestId": "wrong", "state": "accepted"}])
         with patch("builtins.print"), self.assertRaisesRegex(RuntimeError, "send-unconfirmed"):
             workstation.handle(dict(action="send", session=self.session, text="QA"))
         self.assertEqual(workstation.call.call_count, 2)
@@ -82,7 +82,7 @@ class USBBridgeTest(unittest.TestCase):
         for failure in (TimeoutError(), RuntimeError("busy"), RuntimeError("session-unavailable")):
             with self.subTest(error=str(failure)), patch("builtins.print"):
                 w = usb_bridge.Workstation(1, "test")
-                w.call = Mock(side_effect=[{"fence": 7}, TimeoutError(), failure])
+                w.call = Mock(side_effect=[{"fence": 7, "session": {"id": self.session}, "turn": {"state": "idle"}}, TimeoutError(), failure])
                 port, stopped = Mock(), Mock()
                 stopped.is_set.side_effect = [False, False, True]
                 port.read_until.side_effect = [
@@ -145,12 +145,36 @@ class USBBridgeTest(unittest.TestCase):
                     w.handle(dict(action="send", session=self.session, text="test"))
                 self.assertEqual(connection.return_value.request.call_count, 1)
 
+    def test_send_requires_current_idle_session(self):
+        for state in ("busy", "running", "waiting-on-workstation", "cancelling", "waiting-for-input",
+                      "read-only", "unknown", None):
+            with self.subTest(state=state), patch("builtins.print"):
+                w = usb_bridge.Workstation(1, "test")
+                w.call = Mock(return_value={"session": {"id": self.session}, "fence": 7, "turn": {"state": state}})
+                with self.assertRaises(RuntimeError):
+                    w.handle(dict(action="send", session=self.session, text="QA"))
+                w.call.assert_called_once_with(f"/{self.session}/history?compact=1")
+                self.assertNotIn(self.session, w.last_send)
+
+    def test_send_rechecks_fence_session_and_deadline(self):
+        current = {"session": {"id": self.session}, "fence": 7, "turn": {"state": "idle"}}
+        for reply, delay in ((dict(current, fence=8), 0), (dict(current, session={"id": "b" * 32}), 0),
+                             (dict(current, session=None), 0), (current, 15)):
+            with self.subTest(reply=reply, delay=delay):
+                w = usb_bridge.Workstation(1, "test")
+                w.call = Mock(side_effect=[current, reply])
+                w.handle(dict(action="history", session=self.session))
+                with patch("usb_bridge.time.monotonic", side_effect=[0, delay]), self.assertRaises(RuntimeError):
+                    w.handle(dict(action="send", session=self.session, text="QA"))
+                self.assertEqual(w.call.call_count, 2)
+                self.assertNotIn(self.session, w.last_send)
+
     def test_busy_history_never_posts(self):
         workstation = usb_bridge.Workstation(1, "test")
         workstation.call = Mock(return_value={"fence": None, "turn": {"state": "busy"}})
         with self.assertRaisesRegex(RuntimeError, "busy"):
             workstation.handle(dict(action="send", session=self.session, text="QA"))
-        workstation.call.assert_called_once_with(f"/{self.session}/history")
+        workstation.call.assert_called_once_with(f"/{self.session}/history?compact=1")
 
 
 class ConsoleTest(unittest.TestCase):

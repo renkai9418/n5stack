@@ -72,6 +72,7 @@ bool board_screen_command(const char *command);
 void board_screen_pairing(const char *code);
 void board_screen_request(const char *action, bool wifi, bool quiet, const char *session);
 void board_screen_navigate(const char *session);
+bool board_screen_draft_action(unsigned ticket, const char *session, const char *text, bool send, bool deferred);
 unsigned board_screen_stop_target(const char *session, char *turn, size_t capacity);
 void board_screen_message_result(const char *session, const cJSON *messages);
 void board_screen_history_result(const char *session, const cJSON *page);

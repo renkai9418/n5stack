@@ -11,7 +11,8 @@
 #define write_frame(frame) cJSON_Delete(frame)
 #define board_screen_voice_presented() 0
 #define board_wifi_unpaired() false
-#define esp_timer_get_time() 1000
+static int64_t now = 1000;
+#define esp_timer_get_time() now
 #define note_result(result) abort()
 #define board_screen_studio_result(result) abort()
 
@@ -35,7 +36,32 @@ static bool request(const char *action, const char *text)
     strcpy(submitted, text);
     return true;
 }
+static unsigned deferred_confirm_ticket;
+static int64_t deferred_confirm_us;
+static char session[33] = "A";
+static bool review_valid;
+static unsigned discards;
+static bool board_screen_draft_action(unsigned ticket, const char *id, const char *text, bool send, bool deferred)
+{
+    return review_valid && ticket == 17 && !strcmp(id, "A") && !strcmp(text, "replacement");
+}
+#define board_screen_status status
+static void command(const char *line);
 #include "agent_voice.inc"
+
+static void command(const char *line)
+{
+    if (!strcmp(line, "confirm")) confirm();
+    else { assert(!strcmp(line, "discard")); ++discards; }
+}
+
+static void finish_poll(void)
+{
+    assert(deferred_wifi_command && !strcmp(deferred_wifi_command, "confirm"));
+    waiting_for = waiting_wifi_poll = false;
+    deferred_wifi_command = NULL;
+    resume_deferred_confirm();
+}
 
 static void transcript(const char *text)
 {
@@ -69,11 +95,37 @@ int main(void)
     answer_recording = false;
     transcript("replacement");
     assert(!strcmp(event, "draft-ready") && !strcmp(draft, "replacement"));
+    screen_draft_action(true, 17, now);
+    screen_draft_action(false, 17, now);
+    review_valid = true;
+    screen_draft_action(true, 16, now);
+    screen_draft_action(false, 17, now - 10000000);
+    assert(!discards && !sends);
+    screen_draft_action(false, 17, now);
+    assert(discards == 1);
+    waiting_wifi_poll = waiting_for = true;
+    screen_draft_action(true, 17, now);
+    review_valid = false;
+    finish_poll();
+    assert(!sends && !strcmp(event, "send-rejected"));
+    review_valid = true;
+    waiting_wifi_poll = waiting_for = true;
+    screen_draft_action(true, 17, now);
+    now += 10000000;
+    finish_poll();
+    assert(!sends && !strcmp(event, "send-rejected"));
+    waiting_wifi_poll = waiting_for = true;
+    confirm();
+    now += 10000000;
+    finish_poll();
+    assert(!sends && !strcmp(event, "send-rejected"));
     capture_active = true;
     confirm();
     assert(!sends);
     capture_active = false;
-    confirm();
+    waiting_wifi_poll = waiting_for = true;
+    screen_draft_action(true, 17, now);
+    finish_poll();
     assert(sends == 1 && !strcmp(submitted, "replacement") && !strcmp(draft, submitted));
     waiting_for = waiting_usb_send = true;
     reset_link();
@@ -81,5 +133,5 @@ int main(void)
     reset_link();
     assert(receipt_seq && !strcmp(draft, submitted));
     cJSON_Delete(studio_metrics);
-    puts("PASS Agent Link failed/cancelled re-record, answer isolation, explicit send and USB reset");
+    puts("PASS Agent Link failed/cancelled re-record, answer isolation, review binding, deferred expiry, explicit send and USB reset");
 }
