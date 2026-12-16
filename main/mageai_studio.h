@@ -15,6 +15,8 @@ typedef struct {
     int64_t upload_end_us;
     int64_t received_us;
     unsigned frames;
+    unsigned attempts;
+    int http_status;
 } studio_result_t;
 
 esp_err_t board_studio_init(void);

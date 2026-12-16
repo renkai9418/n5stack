@@ -16,6 +16,10 @@ static void test_access(void)
     assert(session_access("session-unavailable") == SESSION_READ_ONLY);
     assert(session_denied("busy") && session_denied("read-only-history"));
     assert(!session_denied(NULL) && !session_denied("ok"));
+    assert(session_refresh_required("stale-workstation"));
+    assert(session_refresh_required("busy") && session_refresh_required("session-unavailable"));
+    assert(!session_refresh_required(NULL) && !session_refresh_required("no-active-turn"));
+    assert(!session_refresh_required("timeout"));
     assert(session_access("idle") == SESSION_WRITABLE);
     assert(session_access("completed") == SESSION_WRITABLE);
     assert(session_access("cancelled") == SESSION_WRITABLE);
@@ -75,6 +79,7 @@ static void test_voice_retry(void)
     assert(!voice_retry_ms(&retry, voice_response_error(401, NULL, false)));
     assert(!voice_retry_ms(&retry, "wifi-offline"));
     assert(!voice_retry_ms(&retry, "recording-too-short"));
+    assert(!voice_retry_ms(&retry, "voice-response-too-large"));
     assert(retry.retries == 0);
 }
 

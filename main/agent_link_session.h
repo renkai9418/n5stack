@@ -28,6 +28,13 @@ static inline bool session_denied(const char *error)
     return error && (!strcmp(error, "busy") || session_access(error) == SESSION_READ_ONLY);
 }
 
+// A definitive rejection invalidates the last write grant. A timeout instead
+// requires a receipt check and must not invite another submission.
+static inline bool session_refresh_required(const char *error)
+{
+    return error && (!strcmp(error, "stale-workstation") || session_denied(error));
+}
+
 typedef struct {
     unsigned delay_s;
     int64_t next_us;

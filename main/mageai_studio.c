@@ -139,21 +139,29 @@ static bool stream_audio(esp_http_client_handle_t client, board_voice_stream_t *
 static cJSON *read_response(esp_http_client_handle_t client, studio_result_t *result)
 {
     char *bytes = heap_caps_malloc(STUDIO_RESPONSE_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!bytes) return NULL;
+    if (!bytes) {
+        strlcpy(result->error, "out-of-memory", sizeof(result->error));
+        return NULL;
+    }
     size_t length;
     int status;
     const esp_err_t err = board_http_read_response(client, bytes, STUDIO_RESPONSE_BYTES, &length, &status);
+    result->http_status = status;
     cJSON *data = err == ESP_OK && length ? cJSON_ParseWithLength(bytes, length + 1) : NULL;
     free(bytes);
     const cJSON *error = cJSON_GetObjectItemCaseSensitive(data, "error");
     const char *code = cJSON_IsString(error) ? error->valuestring : NULL;
     const bool speech = result->kind == STUDIO_VOICE || result->kind == STUDIO_NOTE;
-    if (status == 200 && cJSON_IsObject(data) && (!speech || !code || !code[0])) {
+    // An empty transcript is a valid silence result. Missing or non-text
+    // transcripts must not silently remove a segment from a voice note.
+    const bool transcript = cJSON_IsString(cJSON_GetObjectItemCaseSensitive(data, "transcript"));
+    if (status == 200 && cJSON_IsObject(data) && (!speech || (transcript && (!code || !code[0])))) {
         return data;
     }
     if (speech) {
-        const bool interrupted = err != ESP_ERR_INVALID_SIZE && (err != ESP_OK || (status == 200 && !data));
-        code = voice_response_error(status, code, interrupted);
+        const bool interrupted = err != ESP_OK || (status == 200 && (!code || !code[0]) && !transcript);
+        code = err == ESP_ERR_INVALID_SIZE && status == 200 ? "voice-response-too-large" :
+            voice_response_error(status, code, interrupted && err != ESP_ERR_INVALID_SIZE);
     }
     if (code) strlcpy(result->error, code, sizeof(result->error));
     cJSON_Delete(data);
@@ -218,6 +226,7 @@ static void perform(const studio_job_t *job, studio_result_t *result)
     }
     if (voice) {
         esp_http_client_set_header(client, "Content-Type", "application/vnd.mageai.opus");
+        ++result->attempts;
         const esp_err_t opened = studio_open(client, -1, true);
         if (opened == ESP_OK) {
             result->connected_us = esp_timer_get_time();
@@ -265,7 +274,7 @@ static void perform_voice(const studio_job_t *job, studio_result_t *result)
     voice_retry_t retry = {0};
     for (;;) {
         if (atomic_load(&job->stream->cancelled) || (job->kind == STUDIO_VOICE && board_wifi_unpaired())) return;
-        *result = (studio_result_t){.kind = job->kind};
+        *result = (studio_result_t){.kind = job->kind, .attempts = result->attempts};
         perform(job, result);
         if (result->data || atomic_load(&job->stream->cancelled) ||
             (job->kind == STUDIO_VOICE && board_wifi_unpaired())) return;

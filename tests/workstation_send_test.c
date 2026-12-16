@@ -5,6 +5,10 @@ int main(void)
 {
     const char *id = "1797240600000-0123456789abcdef0123456789abcdef";
     const char *other = "1797240600001-0123456789abcdef0123456789abcdef";
+    assert(operation_id_valid(id) && operation_id_valid(other));
+    assert(!operation_id_valid(NULL) && !operation_id_valid(""));
+    assert(!operation_id_valid("1797240600000-0123456789abcdef0123456789abcdeG"));
+    assert(!operation_id_valid("179724060000x-0123456789abcdef0123456789abcdef"));
     char saved[REQUEST_ID_CAPACITY] = {0};
     send_gate_t gate = {.seq = 1};
     // A timeout during context refresh must prevent the late worker from sending.

@@ -65,9 +65,9 @@ static esp_lcd_panel_handle_t lcd_panel;
 static esp_lcd_panel_io_handle_t lcd_panel_io;
 static lv_timer_t *panel_test_timer;
 static atomic_bool screen_awake;
+static atomic_bool agent_page_visible;
 #if CONFIG_MAGEAI_YIXING_Y2
 static atomic_bool page_sync_pending;
-static atomic_bool agent_page_visible;
 #endif
 static bool screen_powered = true;
 static uint16_t screen_idle_seconds = DEFAULT_SCREEN_IDLE_SECONDS;
@@ -136,7 +136,6 @@ void board_screen_idle_status(bool *awake, uint16_t *seconds)
     lvgl_port_unlock();
 }
 
-#if CONFIG_MAGEAI_YIXING_Y2
 bool board_screen_is_awake(void)
 {
     return atomic_load(&screen_awake);
@@ -147,6 +146,7 @@ bool board_screen_agent_visible(void)
     return atomic_load(&agent_page_visible);
 }
 
+#if CONFIG_MAGEAI_YIXING_Y2
 void board_screen_schedule_page_sync(void)
 {
     atomic_store(&page_sync_pending, true);
@@ -245,6 +245,7 @@ static lv_font_t font_title;
 static lv_font_t font_chat_bold;
 static lv_font_t font_chat_code;
 static bool draft_visible;
+static bool redo_armed;
 static bool turn_active;
 static session_access_t turn_access;
 static session_retry_t session_retry;
@@ -650,11 +651,16 @@ static void show_composer(void)
     const bool chat = visible_view == VIEW_HISTORY;
     refresh_agent_chrome();
     lv_obj_set_flag(composer, LV_OBJ_FLAG_HIDDEN, !chat);
-    lv_obj_set_flag(draft_view, LV_OBJ_FLAG_HIDDEN, !chat || !draft_visible);
-    lv_obj_set_flag(confirmation, LV_OBJ_FLAG_HIDDEN, !chat || !draft_visible);
     const bool voice = recording_active || transcription_pending;
     const bool locked = turn_access != SESSION_WRITABLE || waiting_history;
-    const bool record = chat && (voice || (!draft_visible && !turn_active && !locked));
+    if (!chat || !draft_visible || turn_active || locked) redo_armed = false;
+    lv_obj_set_flag(draft_view, LV_OBJ_FLAG_HIDDEN, !chat || !draft_visible || voice || redo_armed);
+    lv_obj_set_flag(confirmation, LV_OBJ_FLAG_HIDDEN, !chat || !draft_visible || voice);
+    lv_obj_set_flag(discard_button, LV_OBJ_FLAG_HIDDEN, redo_armed);
+    lv_obj_set_flag(send_button, LV_OBJ_FLAG_HIDDEN, redo_armed);
+    const char *redo_label = tr(redo_armed ? "取消" : "重录");
+    if (strcmp(lv_label_get_text(redo_text), redo_label)) lv_label_set_text_static(redo_text, redo_label);
+    const bool record = chat && (voice || ((!draft_visible || redo_armed) && !turn_active && !locked));
     lv_obj_set_flag(record_button, LV_OBJ_FLAG_HIDDEN, !record);
     lv_obj_set_flag(stop_button, LV_OBJ_FLAG_HIDDEN, !chat || !turn_active || voice || locked);
     const bool retry = chat && !voice && turn_access == SESSION_RECHECK;
@@ -667,9 +673,9 @@ static void show_composer(void)
     sync_choice_sheet();
     disable_control(record_button, transcription_pending);
     const bool checking = unconfirmed_session_id[0] != '\0';
-    disable_control(send_button, !draft_visible || send_pending || checking || locked);
+    disable_control(send_button, !draft_visible || send_pending || checking || locked || turn_active || voice || redo_armed);
     disable_control(discard_button, send_pending);
-    disable_control(redo_button, send_pending || checking || locked);
+    disable_control(redo_button, send_pending || checking || locked || turn_active || voice);
     disable_control(stop_button, stop_pending);
     const char *send_label = checking ? tr("待核对") : send_pending ? tr("发送中") : tr("发送");
     const char *stop_label = stop_pending ? tr("正在停止") : tr("停止");
@@ -2338,9 +2344,7 @@ static void show_shell(shell_page_t page)
         screen_activity_us = esp_timer_get_time();
     }
     shell_page = page;
-#if CONFIG_MAGEAI_YIXING_Y2
     atomic_store(&agent_page_visible, page == SHELL_AGENT);
-#endif
     sync_choice_sheet();
     wifi_settings_label = NULL;
     usage_content = NULL;
@@ -3791,6 +3795,7 @@ static void show_voice_processing(void)
 
 static void reset_voice_controls(void)
 {
+    redo_armed = false;
     recording_active = false;
     transcription_pending = false;
     answer_recording_choice[0] = '\0';
@@ -4032,7 +4037,8 @@ static void finish_view(const char *detail)
                 if (rechecking && turn_access == SESSION_WRITABLE && shell_page == SHELL_AGENT) {
                     show_toast("会话已恢复", NULL, GOOD_SOFT);
                 }
-                if (draft_visible && turn_access == SESSION_WRITABLE) set_turn_status("确认草稿", DIM);
+                if (draft_visible && !turn_active && turn_access == SESSION_WRITABLE)
+                    set_turn_status(redo_armed ? "按住说话" : "确认草稿", DIM);
                 else display_turn(pending_turn, pending_reason, is_approval_choice(pending_choice));
             }
         }
@@ -4190,6 +4196,10 @@ static const char *voice_error_message(const char *detail)
 {
     if (!detail) detail = "";
     if (!strcmp(detail, "wifi-offline")) return "请先连接 Wi-Fi";
+    if (!strcmp(detail, "note-space")) return "速记空间不足，请处理已有草稿。";
+    if (!strcmp(detail, "out-of-memory")) return "设备内存不足";
+    if (!strcmp(detail, "recording-error")) return "请重新录音。";
+    if (!strcmp(detail, "voice-response-too-large")) return "转写内容过长，请分段录音。";
     if (!board_studio_voice_configured() || !strcmp(detail, "device-unauthorized")) return "请先绑定工作站";
     if (!strcmp(detail, "voice-busy") || !strcmp(detail, "voice-queue-full")) return "转写繁忙，请稍后重试。";
     if (!strcmp(detail, "voice-connect-failed")) return "请检查网络后重试。";
@@ -4303,7 +4313,9 @@ void board_screen_status(const char *status, const char *detail)
         const bool empty = !note_current(&notes)->length;
         note_finish(&notes, !strcmp(status, "note-interrupted"));
         reset_note_controls();
-        if (empty && studio_voice_button) show_toast("转写未完成", "请重新录音。", WARN_SOFT);
+        if (studio_voice_button && (empty || detail)) {
+            show_toast("转写未完成", detail ? voice_error_message(detail) : "没有识别到语音。", WARN_SOFT);
+        }
     } else if (!strcmp(status, "studio-voice-unavailable")) {
         if (recording_active || transcription_pending) set_turn_status("请重试", WARN);
         reset_voice_controls();
@@ -4312,6 +4324,12 @@ void board_screen_status(const char *status, const char *detail)
         if (studio_catalog_state == FETCH_PENDING) studio_catalog_state = FETCH_ERROR;
         if (studio_app_state == FETCH_PENDING) studio_app_state = FETCH_ERROR;
         if (shell_page == SHELL_STORE || shell_page == SHELL_STUDIO_APP) show_shell(shell_page);
+    } else if (!strcmp(status, "redo-draft")) {
+        if (draft_visible && !turn_active && turn_access == SESSION_WRITABLE && !send_pending &&
+            !unconfirmed_session_id[0] && !recording_active && !transcription_pending) {
+            redo_armed = !redo_armed;
+            set_turn_status(redo_armed ? "按住说话" : "确认草稿", DIM);
+        }
     } else if (!strcmp(status, "draft-ready")) {
         reset_voice_controls();
         draft_visible = true;
@@ -4325,7 +4343,7 @@ void board_screen_status(const char *status, const char *detail)
         strlcpy(unconfirmed_session_id, detail, sizeof(unconfirmed_session_id));
         send_pending = turn_active = false;
         show_unconfirmed_delivery();
-        show_toast("发送结果未知", tr("正在核对原回执。"), WARN_SOFT);
+        show_toast("发送结果未知", board_wifi_configured() ? "正在核对原回执。" : "请在工作站核对发送结果。", WARN_SOFT);
     } else if (!strcmp(status, "discarded") || !strcmp(status, "no-draft") || !strcmp(status, "submitted") ||
                !strcmp(status, "link-reset")) {
         if (!strcmp(status, "link-reset")) {
@@ -4348,6 +4366,20 @@ void board_screen_status(const char *status, const char *detail)
     } else if (!strcmp(status, "send-pending")) {
         send_pending = true;
         set_turn_status("发送中", WARN);
+    } else if (!strcmp(status, "session-refresh-required")) {
+        send_pending = stop_pending = choice_pending = turn_active = false;
+        render_choice(NULL);
+        set_session_access(session_access(detail));
+        if (session_denied(detail)) {
+            display_turn(turn_access == SESSION_READ_ONLY ? "read-only" : "busy", "", false);
+        } else {
+            set_turn_status("同步中", WARN);
+            show_toast("工作站已变化", draft_visible ? "草稿已保留，请刷新后确认发送。" : "正在刷新会话", WARN_SOFT);
+        }
+    } else if (!strcmp(status, "turn-ended")) {
+        stop_pending = turn_active = false;
+        set_turn_status("任务已结束", DIM);
+        show_toast("任务已结束", NULL, SOFT);
     } else if (!strcmp(status, "send-rejected")) {
         send_pending = false;
         set_turn_status("发送未成功", WARN);

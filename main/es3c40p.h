@@ -60,9 +60,9 @@ void board_screen_touch(int x, int y, bool pressed);
 void board_screen_toggle(void);
 void board_screen_set_powered(bool powered);
 void board_screen_idle_status(bool *awake, uint16_t *seconds);
-#if CONFIG_MAGEAI_YIXING_Y2
 bool board_screen_is_awake(void);
 bool board_screen_agent_visible(void);
+#if CONFIG_MAGEAI_YIXING_Y2
 void board_screen_schedule_page_sync(void);
 const char *board_screen_take_page_sync(void);
 #endif

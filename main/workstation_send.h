@@ -6,6 +6,12 @@
 
 #define REQUEST_ID_CAPACITY 47
 
+static inline bool operation_id_valid(const char *id)
+{
+    return id && strlen(id) == REQUEST_ID_CAPACITY - 1 && id[13] == '-' &&
+        strspn(id, "0123456789") == 13 && strspn(id + 14, "0123456789abcdef") == 32;
+}
+
 // The queue producer and network task access this only under send_lock.
 // A timeout wins either before dispatch (no POST) or after publication of the ID.
 typedef struct {

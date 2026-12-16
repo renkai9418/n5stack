@@ -112,12 +112,6 @@ static bool private_address(const char *address)
     return (ip >> 24) == 10 || (ip >> 20) == 0xac1 || (ip >> 16) == 0xc0a8;
 }
 
-static bool operation_id_valid(const char *id)
-{
-    return id && strlen(id) == 46 && id[13] == '-' &&
-        strspn(id, "0123456789") == 13 && strspn(id + 14, "0123456789abcdef") == 32;
-}
-
 static esp_err_t save_settings(const wifi_settings_t *value)
 {
     nvs_handle_t nvs;
@@ -433,7 +427,9 @@ static bool ensure_session_context(const char *session, bool need_turn, wifi_res
     const char *state = field(cJSON_GetObjectItemCaseSensitive(snapshot, "turn"), "state");
     const bool ready = session_context_ready(session, need_turn);
     if (!ready) {
-        const char *error = session_denied(state) ? state : need_turn ? "No active turn" : "Session unavailable";
+        const char *error = session_denied(state) ? state :
+            need_turn && session_context_ready(session, false) && !session_turn_active(state) ?
+            "no-active-turn" : "Session unavailable";
         strlcpy(result->error, error, sizeof(result->error));
     }
     cJSON_Delete(snapshot);
@@ -443,9 +439,10 @@ static bool ensure_session_context(const char *session, bool need_turn, wifi_res
 static cJSON *call_mutation(const char *path, const char *body, wifi_result_t *result)
 {
     cJSON *reply = call(path, body, strlen(body), "application/json", true, result);
-    if (!reply && (!strcmp(result->error, "stale-workstation") || session_denied(result->error))) {
+    if (!reply && session_refresh_required(result->error)) {
         session_context.session[0] = 0;
     }
+    if (!reply && !strcmp(result->error, "no-active-turn")) session_context.turn[0] = 0;
     return reply;
 }
 

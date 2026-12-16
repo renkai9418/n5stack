@@ -18,6 +18,8 @@ import serial
 from board_console import open_console
 
 PREFIX = b"@mageai "
+# Includes the terminating newline (INPUT_CAPACITY in main/mageai.c).
+BOARD_LINE_BYTES = 2048
 SESSION_ID = re.compile(r"[0-9a-f]{32}")
 AUDIO_MAX_BYTES = 16_000 * 2 * 8
 OPERATION_ID = re.compile(r"[0-9]{13}-[0-9a-f]{32}")
@@ -58,7 +60,7 @@ class Workstation:
         action = frame.get("action")
         session = frame.get("session")
         if action == "list":
-            return self.call("")
+            return self.call("?view=workbench")
         if not isinstance(session, str) or not SESSION_ID.fullmatch(session):
             raise ValueError("invalid-session")
         if action == "history":
@@ -70,10 +72,17 @@ class Workstation:
             return self.call(f"/{session}/receipt?" + urlencode({"requestId": request_id}))
         if action not in ("send", "cancel"):
             raise ValueError("unsupported-action")
-        history = self.call(f"/{session}/history")
+        try:
+            history = self.call(f"/{session}/history")
+        except (OSError, http.client.HTTPException, RuntimeError, ValueError) as error:
+            # No POST has been attempted. A failed preflight cannot lose a receipt.
+            if action == "send" and str(error) not in ("busy", "session-unavailable", "read-only", "read-only-history"):
+                raise RuntimeError("send-rejected") from error
+            raise
         fence = history.get("fence")
         if type(fence) is not int:
-            raise RuntimeError("session-not-writable")
+            state = history.get("turn", {}).get("state")
+            raise RuntimeError(state if state in ("busy", "read-only", "read-only-history") else "session-not-writable")
         request_id = f"{time.time_ns() // 1_000_000}-{uuid.uuid4().hex}"
         body = {"fence": fence, "requestId": request_id}
         if action == "cancel":
@@ -86,11 +95,48 @@ class Workstation:
             raise ValueError("invalid-draft")
         self.last_send[session] = request_id
         print(f"Request ID: {request_id}", flush=True)
-        return self.call(f"/{session}/send", {**body, "text": text})
+        try:
+            result = self.call(f"/{session}/send", {**body, "text": text})
+        except (OSError, http.client.HTTPException, RuntimeError, ValueError) as error:
+            if isinstance(error, RuntimeError) and str(error) in ("busy", "stale-workstation", "session-unavailable",
+                                                                 "read-only", "read-only-history"):
+                raise
+            # The POST may have reached Relay. Never replay it to recover a lost response.
+            result = self.call(f"/{session}/receipt?" + urlencode({"requestId": request_id}))
+            if result.get("recorded") is not True:
+                raise RuntimeError("send-unconfirmed") from error
+        if result.get("requestId") != request_id:
+            raise RuntimeError("send-unconfirmed")
+        return result
 
 
 def print_frame(frame):
     print(json.dumps(frame, ensure_ascii=False, indent=2), flush=True)
+
+
+def encode_frame(seq, kind, **fields):
+    response = {"type": kind, "seq": seq, **fields}
+    return PREFIX + json.dumps(response, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace") + b"\n"
+
+
+def message_record(message):
+    # Budget for the largest sequence number and JSON escape sequences, not
+    # just the number of Unicode characters.
+    text = message["text"]
+    record = {"kind": "message", "role": message["role"], "text": text[:640],
+              "truncated": bool(message.get("truncated")) or len(text) > 640}
+    if len(encode_frame(0xFFFFFFFF, "data", data=record)) > BOARD_LINE_BYTES:
+        record["truncated"] = True
+        low, high = 0, len(record["text"])
+        while low < high:
+            mid = (low + high + 1) // 2
+            record["text"] = text[:mid]
+            if len(encode_frame(0xFFFFFFFF, "data", data=record)) <= BOARD_LINE_BYTES:
+                low = mid
+            else:
+                high = mid - 1
+        record["text"] = text[:low]
+    return record
 
 
 def board_records(result):
@@ -100,12 +146,14 @@ def board_records(result):
             "id": session["id"],
             "title": session["title"],
             "project": session["project"],
+            "agent": session.get("agent", ""),
+            "state": session.get("state", "unknown"),
         }
     if "turn" in result:
-        yield {"kind": "turn", "state": result["turn"]["state"]}
+        turn = result["turn"]
+        yield {"kind": "turn", "state": turn["state"], "reason": (turn.get("reason") or "")[:160]}
     for message in result.get("messages", [])[-12:]:
-        text = message["text"]
-        yield {"kind": "message", "role": message["role"], "text": text[:180], "truncated": len(text) > 180}
+        yield message_record(message)
     if "transcript" in result:
         yield {"kind": "transcript", "text": result["transcript"]}
     if "requestId" in result or "cancelled" in result:
@@ -118,8 +166,7 @@ def service_board(port, send, workstation, stopped):
     transfer = None
 
     def respond(seq, kind, **fields):
-        response = {"type": kind, "seq": seq, **fields}
-        send(PREFIX + json.dumps(response, ensure_ascii=False).encode("utf-8") + b"\n")
+        send(encode_frame(seq, kind, **fields))
 
     def advance():
         nonlocal pending
@@ -183,7 +230,8 @@ def service_board(port, send, workstation, stopped):
         pending = None
         transfer = None
         if workstation is None:
-            respond(seq, "reply", detail="Local workstation token is missing.")
+            detail = "send-rejected" if frame.get("action") == "send" else "Local workstation token is missing."
+            respond(seq, "reply", detail=detail)
             continue
         if frame.get("action") == "transcribe":
             session = frame.get("session", "")
@@ -197,11 +245,11 @@ def service_board(port, send, workstation, stopped):
             result = workstation.handle(frame)
         except (OSError, http.client.HTTPException, RuntimeError, ValueError) as error:
             detail = str(error)[:180]
-            if frame.get("action") == "send":
-                detail += " | Check receipt or history before sending again."
+            if frame.get("action") == "send" and detail in ("invalid-draft", "session-not-writable"):
+                detail = "send-rejected"
             respond(seq, "reply", detail=detail)
             continue
-        detail = "ok" if result.get("cancelled") is not False else "cancel not confirmed"
+        detail = "cancel not confirmed" if result.get("cancelled") is False and result.get("state") != "cancelling" else "ok"
         pending = (seq, board_records(result), detail)
         advance()
 
