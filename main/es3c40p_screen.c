@@ -25,12 +25,15 @@
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "es3c40p_strings.h"
+#include "es3c40p_portal.h"
 #include "es3c40p_wifi.h"
 #include "mageai_app_import.h"
 #if CONFIG_MAGEAI_OTA_UPDATES
 #include "mageai_ota.h"
 #endif
 #include "nvs.h"
+#include "note_drafts.h"
+#include "message_reader.h"
 #include "tile_stack.h"
 #if CONFIG_MAGEAI_ES3C40P
 #include "sd_media.h"
@@ -40,7 +43,7 @@ LV_FONT_DECLARE(mageai_cjk_11);
 LV_FONT_DECLARE(mageai_cjk_14);
 LV_FONT_DECLARE(mageai_cjk_14_bold);
 LV_FONT_DECLARE(mageai_cjk_17);
-LV_FONT_DECLARE(mageai_kana_14);
+LV_FONT_DECLARE(relay_symbols);
 LV_FONT_DECLARE(mageai_chat_mono);
 
 #define SCREEN_W BOARD_SCREEN_WIDTH
@@ -202,6 +205,8 @@ static lv_obj_t *wifi_device_keyboard;
 static lv_obj_t *wifi_device_reveal_label;
 static board_wifi_network_t wifi_devices[BOARD_WIFI_SCAN_MAX];
 static board_wifi_network_t wifi_selected;
+static board_wifi_network_t saved_networks[BOARD_KNOWN_NETWORKS];
+static size_t saved_network_count;
 static size_t wifi_device_count;
 static bool wifi_device_scanning;
 static bool wifi_device_connecting;
@@ -223,6 +228,9 @@ static char pending_reason[160];
 static char pending_title[363];
 static char pending_session_id[33];
 static char visible_session_id[33];
+static char reading_id[128];
+static char *reading_text;
+static unsigned reading_page;
 static char unconfirmed_session_id[33];
 static char cached_chat_id[33];
 static char cached_chat_title[363];
@@ -275,7 +283,7 @@ enum {
 };
 
 typedef enum {
-    SHELL_HOME, SHELL_AGENT, SHELL_USAGE, SHELL_SETTINGS, SHELL_WIFI, SHELL_WORKSTATION,
+    SHELL_HOME, SHELL_AGENT, SHELL_MESSAGE, SHELL_USAGE, SHELL_SETTINGS, SHELL_WIFI, SHELL_WORKSTATION,
     SHELL_WIFI_DEVICE, SHELL_WIFI_PASSWORD,
     SHELL_LANGUAGE, SHELL_TIME_ZONE, SHELL_SCREEN_IDLE, SHELL_ABOUT, SHELL_STORE, SHELL_APP, SHELL_REMOVE, SHELL_TIMER,
     SHELL_STUDIO_VOICE, SHELL_NOTE_HISTORY, SHELL_NOTE_DETAIL, SHELL_STUDIO_APP, SHELL_STUDIO_RUN, SHELL_APP_IMPORT,
@@ -363,12 +371,10 @@ static int64_t app_import_deadline;
 static char app_import_url[APP_IMPORT_URL_BYTES];
 static bool app_import_link_ready;
 static cJSON *app_import_package;
-#define NOTE_TEXT_LIMIT (64 * 1024)
 #define NOTE_PAGE_BYTES 1440
-static char *studio_note;
-static size_t studio_note_length;
-static unsigned studio_note_page;
-static bool studio_note_recording, studio_note_finalizing, studio_note_interrupted;
+static note_book_t notes;
+static lv_obj_t *note_switch_button;
+static bool studio_note_recording, studio_note_finalizing;
 #if CONFIG_MAGEAI_ES3C40P
 static bool note_sd_busy;
 #endif
@@ -422,24 +428,36 @@ static void disable_control(lv_obj_t *control, bool disabled);
 static void note_open_history(lv_event_t *event);
 #endif
 
-static size_t note_boundary(size_t offset)
+static size_t note_boundary(const note_draft_t *draft, size_t offset)
 {
-    while (offset < studio_note_length && ((unsigned char)studio_note[offset] & 0xc0) == 0x80) ++offset;
+    while (offset < draft->length && ((unsigned char)draft->text[offset] & 0xc0) == 0x80) ++offset;
     return offset;
 }
 
 static void refresh_studio_voice(void)
 {
     if (!studio_voice_button) return;
+    const note_draft_t *draft = note_current(&notes);
     const bool active = studio_note_recording || studio_note_finalizing;
-    const bool has_text = studio_note_length != 0;
+    const bool has_text = draft->length != 0;
     lv_label_set_text(studio_voice_label, tr(studio_note_finalizing ? "正在处理余下录音" :
-        studio_note_recording ? "结束录音" : "开始录音"));
-    disable_control(studio_voice_button, !studio_note_recording &&
-        (active || has_text || !board_studio_voice_configured()));
-    const char *message = studio_note_interrupted ? "录音中断，已转写的文字仍可查看" :
+        studio_note_recording ? "结束录音" : has_text ? "新录一条" : "开始录音"));
+    bool busy = active;
+#if CONFIG_MAGEAI_ES3C40P
+    busy |= note_sd_busy;
+#endif
+    const bool full = notes.count == NOTE_DRAFT_LIMIT;
+    disable_control(studio_voice_button, !studio_note_recording && (busy || full || !board_studio_voice_configured()));
+    lv_obj_set_flag(note_switch_button, LV_OBJ_FLAG_HIDDEN, active || notes.count < 2);
+    disable_control(note_switch_button, busy);
+    if (!active && notes.count > 1) {
+        lv_label_set_text_fmt(lv_obj_get_child(note_switch_button, 0), tr("切换草稿 %u/%u"),
+            notes.selected + 1, notes.count);
+    }
+    const char *message = draft->interrupted ? "录音中断，已转写的文字仍可查看" :
         studio_note_recording ? "录音转写中" : !board_studio_voice_configured() && !active && !has_text ?
-        "请先绑定工作站" : NULL;
+        "请先绑定工作站" : !active && full ? "草稿已满，请先处理一条。" :
+        !active && has_text ? "临时草稿，重启后清除" : NULL;
     const bool can_review = !active && has_text;
     bool can_discard = can_review;
 #if CONFIG_MAGEAI_ES3C40P
@@ -453,18 +471,18 @@ static void refresh_studio_voice(void)
         lv_obj_set_flag(studio_note_status, LV_OBJ_FLAG_HIDDEN, !message);
         lv_label_set_text(studio_note_status, message ? tr(message) : "");
     }
-    lv_obj_set_flag(studio_note_pages, LV_OBJ_FLAG_HIDDEN, active || studio_note_length <= NOTE_PAGE_BYTES);
-    disable_control(studio_note_prev, studio_note_page == 0);
-    size_t start = active && studio_note_length > NOTE_PAGE_BYTES ? studio_note_length - NOTE_PAGE_BYTES :
-        (size_t)studio_note_page * NOTE_PAGE_BYTES;
-    size_t end = active ? studio_note_length : start + NOTE_PAGE_BYTES;
-    if (end > studio_note_length) end = studio_note_length;
-    start = note_boundary(start);
-    end = note_boundary(end);
-    disable_control(studio_note_next, end >= studio_note_length);
+    lv_obj_set_flag(studio_note_pages, LV_OBJ_FLAG_HIDDEN, active || draft->length <= NOTE_PAGE_BYTES);
+    disable_control(studio_note_prev, draft->page == 0);
+    size_t start = active && draft->length > NOTE_PAGE_BYTES ? draft->length - NOTE_PAGE_BYTES :
+        (size_t)draft->page * NOTE_PAGE_BYTES;
+    size_t end = active ? draft->length : start + NOTE_PAGE_BYTES;
+    if (end > draft->length) end = draft->length;
+    start = note_boundary(draft, start);
+    end = note_boundary(draft, end);
+    disable_control(studio_note_next, end >= draft->length);
     if (has_text && end > start) {
         char page[NOTE_PAGE_BYTES + 4];
-        memcpy(page, studio_note + start, end - start);
+        memcpy(page, draft->text + start, end - start);
         page[end - start] = '\0';
         lv_label_set_text(studio_note_label, page);
         if (active) lv_obj_scroll_to_y(studio_note_view, lv_obj_get_scroll_y(studio_note_view) +
@@ -474,39 +492,62 @@ static void refresh_studio_voice(void)
     }
 }
 
+static bool note_available(void)
+{
+#if CONFIG_MAGEAI_ES3C40P
+    if (note_sd_busy) return false;
+#endif
+    return notes.count < NOTE_DRAFT_LIMIT && !studio_note_recording && !studio_note_finalizing;
+}
+
 bool board_screen_note_can_start(void)
 {
     if (!display_handle || !lvgl_port_lock(0)) return false;
-    const bool ready = !studio_note_length && !studio_note_recording && !studio_note_finalizing;
+    const bool ready = note_available();
     lvgl_port_unlock();
     return ready;
 }
 
+static void *note_allocate(size_t bytes)
+{
+    return heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+}
+
 bool board_screen_note_append(const char *text)
 {
-    if (!text[0]) return true;
     if (!display_handle || !lvgl_port_lock(0)) return false;
-    const size_t length = strlen(text);
-    if (!studio_note) studio_note = heap_caps_malloc(NOTE_TEXT_LIMIT + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    bool ok = studio_note && length + (studio_note_length != 0) <= NOTE_TEXT_LIMIT - studio_note_length;
-    if (ok) {
-        if (studio_note_length) studio_note[studio_note_length++] = '\n';
-        memcpy(studio_note + studio_note_length, text, length + 1);
-        studio_note_length += length;
-        refresh_studio_voice();
-    }
+    const bool ok = (studio_note_recording || studio_note_finalizing) && note_append(&notes, text, note_allocate);
+    if (ok) refresh_studio_voice();
     lvgl_port_unlock();
     return ok;
 }
 
+static void reset_note_controls(void)
+{
+    if (!studio_voice_button) return;
+    lv_label_set_text(lv_obj_get_child(studio_note_discard, 0), tr("丢弃"));
+    lv_obj_scroll_to_y(studio_note_view, 0, LV_ANIM_OFF);
+}
+
 static void note_erase_draft(void)
 {
-    free(studio_note);
-    studio_note = NULL;
-    studio_note_length = studio_note_page = 0;
-    studio_note_interrupted = false;
-    if (studio_note_discard) lv_label_set_text(lv_obj_get_child(studio_note_discard, 0), tr("丢弃"));
+    note_remove(&notes);
+    reset_note_controls();
 }
+
+static void switch_note(lv_event_t *event)
+{
+    (void)event;
+    if (studio_note_recording || studio_note_finalizing || notes.count < 2) return;
+#if CONFIG_MAGEAI_ES3C40P
+    if (note_sd_busy) return;
+#endif
+    notes.selected = (notes.selected + 1) % notes.count;
+    note_current(&notes)->page = 0;
+    reset_note_controls();
+    refresh_studio_voice();
+}
+
 static void refresh_agent_chrome(void);
 static void refresh_language(void);
 static void render_usage(lv_obj_t *parent);
@@ -551,13 +592,16 @@ static void label_width(lv_obj_t *obj, lv_label_long_mode_t mode)
 
 static void draw_qr(lv_obj_t *parent, const char *payload, int size, int border)
 {
-    lv_obj_t *qr = lv_qrcode_create(parent);
+    // Reserve the quiet zone outside the QR canvas so no modules are covered.
+    lv_obj_t *frame = plain(parent);
+    lv_obj_set_size(frame, size + border * 2, size + border * 2);
+    fill(frame, 0xFFFFFF, 0);
+    lv_obj_t *qr = lv_qrcode_create(frame);
     lv_qrcode_set_size(qr, size);
+    lv_obj_center(qr);
     lv_qrcode_set_dark_color(qr, lv_color_black());
     lv_qrcode_set_light_color(qr, lv_color_white());
-    lv_obj_set_style_border_width(qr, border, 0);
-    lv_obj_set_style_border_color(qr, lv_color_white(), 0);
-    if (lv_qrcode_update(qr, payload, strlen(payload)) != LV_RESULT_OK) lv_obj_delete(qr);
+    if (lv_qrcode_update(qr, payload, strlen(payload)) != LV_RESULT_OK) lv_obj_delete(frame);
 }
 
 static lv_obj_t *column(lv_obj_t *parent, int32_t gap)
@@ -784,7 +828,7 @@ static void update_battery(lv_timer_t *timer)
 static void check_screen_idle(void)
 {
     if (screen_awake && screen_idle_seconds && !physical_touch.down && !simulated_touch.down &&
-        !recording_active && !panel_test_timer && shell_page != SHELL_APP_IMPORT &&
+        !recording_active && !panel_test_timer && shell_page != SHELL_APP_IMPORT && !wifi_setup_panel &&
         esp_timer_get_time() - screen_activity_us >= (int64_t)screen_idle_seconds * 1000000) {
         set_screen_awake(false);
     }
@@ -1198,7 +1242,7 @@ static void note_record_toggle(lv_event_t *event)
 
 static void note_draft_page(lv_event_t *event)
 {
-    studio_note_page += (intptr_t)lv_event_get_user_data(event);
+    note_current(&notes)->page += (intptr_t)lv_event_get_user_data(event);
     refresh_studio_voice();
     lv_obj_scroll_to_y(studio_note_view, 0, LV_ANIM_OFF);
 }
@@ -1215,7 +1259,6 @@ static void note_discard(lv_event_t *event)
         return;
     }
     note_erase_draft();
-    lv_label_set_text(lv_obj_get_child(studio_note_discard, 0), tr("丢弃"));
     refresh_studio_voice();
 }
 
@@ -1515,6 +1558,7 @@ static void confirm_app_import(lv_event_t *event)
 {
     (void)event;
     if (!app_import_package) return;
+    const bool updating = installed_package(field(app_import_package, "slug")) != NULL;
     const esp_err_t err = save_studio_app(app_import_package, true);
     if (err != ESP_OK) {
         show_toast(err == ESP_ERR_NVS_NOT_ENOUGH_SPACE ? "应用存储空间不足" : "保存失败", NULL, WARN_SOFT);
@@ -1522,7 +1566,7 @@ static void confirm_app_import(lv_event_t *event)
     }
     installed_tab = true;
     show_shell(SHELL_STORE);
-    show_toast("应用已安装", NULL, GOOD_SOFT);
+    show_toast(updating ? "已更新" : "应用已安装", NULL, GOOD_SOFT);
 }
 
 static void render_app_import(lv_obj_t *content)
@@ -1549,7 +1593,7 @@ static void render_app_import(lv_obj_t *content)
     lv_obj_t *prompt = label(content, tr("扫码，或在同一 Wi-Fi 打开地址"), &font_body, DIM);
     label_width(prompt, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_align(prompt, LV_TEXT_ALIGN_CENTER, 0);
-    draw_qr(content, app_import_url, 152, 16);
+    draw_qr(content, app_import_url, SCREEN_W == 240 ? 116 : 152, SCREEN_W == 240 ? 16 : 20);
     lv_obj_t *address = label(content, app_import_url, &font_small, INK);
     label_width(address, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_align(address, LV_TEXT_ALIGN_CENTER, 0);
@@ -1763,9 +1807,10 @@ static bool note_queue(sd_media_op_t op, char *text)
 static void note_save(lv_event_t *event)
 {
     (void)event;
-    if (note_sd_busy || studio_note_recording || studio_note_finalizing || !studio_note_length) return;
-    char *copy = heap_caps_malloc(studio_note_length + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (copy) memcpy(copy, studio_note, studio_note_length + 1);
+    const note_draft_t *draft = note_current(&notes);
+    if (note_sd_busy || studio_note_recording || studio_note_finalizing || !draft->length) return;
+    char *copy = heap_caps_malloc(draft->length + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (copy) memcpy(copy, draft->text, draft->length + 1);
     if (!copy || !note_queue(SD_SAVE_NOTE, copy)) {
         free(copy);
         show_toast("保存失败", NULL, WARN_SOFT);
@@ -2201,14 +2246,23 @@ static void wifi_device_rescan(lv_event_t *event)
     }
 }
 
-bool board_screen_wifi_credentials(char ssid[33], char password[64])
+static bool has_saved_password(void)
+{
+    for (size_t i = 0; i < saved_network_count; ++i) {
+        if (saved_networks[i].secured && !strcmp(saved_networks[i].ssid, wifi_selected.ssid)) return true;
+    }
+    return false;
+}
+
+bool board_screen_wifi_credentials(char ssid[33], char password[64], bool *use_saved)
 {
     if (!lvgl_port_lock(0)) return false;
     bool valid = false;
     if (shell_page == SHELL_WIFI_PASSWORD && !wifi_device_connecting && wifi_selected.ssid[0]) {
         const char *text = wifi_password ? lv_textarea_get_text(wifi_password) : "";
         const size_t length = strlen(text);
-        if (length < 64 && (!wifi_selected.secured || length >= 8)) {
+        *use_saved = wifi_selected.secured && !length && has_saved_password();
+        if (length < 64 && (!wifi_selected.secured || length >= 8 || *use_saved)) {
             strlcpy(ssid, wifi_selected.ssid, 33);
             strlcpy(password, text, 64);
             valid = true;
@@ -2230,11 +2284,50 @@ void board_screen_wifi_scan_result(const board_wifi_network_t *networks, size_t 
     lvgl_port_unlock();
 }
 
+static void change_message_page(lv_event_t *event)
+{
+    const int delta = (intptr_t)lv_event_get_user_data(event);
+    if (!reading_text || (delta < 0 && !reading_page) ||
+        (delta > 0 && (reading_page + 1) * MESSAGE_PAGE_BYTES >= strlen(reading_text))) return;
+    reading_page += delta;
+    show_shell(SHELL_MESSAGE);
+}
+
+static void render_message_page(lv_obj_t *content)
+{
+    const size_t length = strlen(reading_text);
+    const size_t start = message_boundary(reading_text, length, reading_page * MESSAGE_PAGE_BYTES);
+    const size_t end = message_boundary(reading_text, length, (reading_page + 1) * MESSAGE_PAGE_BYTES);
+    if (length > MESSAGE_PAGE_BYTES) {
+        lv_obj_t *bar = row(content);
+        lv_obj_t *prev = control(bar, PANEL, true);
+        label(prev, LV_SYMBOL_LEFT, &lv_font_montserrat_14, INK);
+        lv_obj_add_event_cb(prev, change_message_page, LV_EVENT_CLICKED, (void *)-1);
+        disable_control(prev, !reading_page);
+        lv_label_set_text_fmt(label(bar, "", &font_small, DIM), "%u / %u", reading_page + 1,
+            (unsigned)((length + MESSAGE_PAGE_BYTES - 1) / MESSAGE_PAGE_BYTES));
+        lv_obj_t *next = control(bar, PANEL, true);
+        label(next, LV_SYMBOL_RIGHT, &lv_font_montserrat_14, INK);
+        lv_obj_add_event_cb(next, change_message_page, LV_EVENT_CLICKED, (void *)1);
+        disable_control(next, end == length);
+    }
+    char page[MESSAGE_PAGE_BYTES + 4];
+    memcpy(page, reading_text + start, end - start);
+    page[end - start] = 0;
+    lv_obj_t *body_text = label(content, page, &font_body, INK);
+    label_width(body_text, LV_LABEL_LONG_WRAP);
+}
+
 static void show_shell(shell_page_t page)
 {
 #if CONFIG_MAGEAI_OTA_UPDATES
     if (page != SHELL_ABOUT && mageai_ota_installing()) page = SHELL_ABOUT;
 #endif
+    if (page != SHELL_MESSAGE) {
+        free(reading_text);
+        reading_text = NULL;
+    }
+    if (page != SHELL_AGENT) reading_id[0] = 0;
     const bool entering_agent = shell_page != SHELL_AGENT && page == SHELL_AGENT;
     if (page != SHELL_AGENT && agent_refreshing) stop_agent_refresh(false);
     if (page == SHELL_TIMER && !timer_installed) page = SHELL_HOME;
@@ -2257,7 +2350,7 @@ static void show_shell(shell_page_t page)
     timer_value = NULL;
     studio_timer_value = NULL;
     studio_voice_button = studio_voice_label = studio_note_label = NULL;
-    studio_note_discard = NULL;
+    studio_note_discard = note_switch_button = NULL;
     dismiss_toast();
     lv_obj_set_flag(body, LV_OBJ_FLAG_HIDDEN, page != SHELL_AGENT);
     lv_obj_set_flag(shell, LV_OBJ_FLAG_HIDDEN, page == SHELL_AGENT);
@@ -2285,6 +2378,7 @@ static void show_shell(shell_page_t page)
 
     lv_obj_set_style_pad_hor(shell, PAGE_INSET, 0);
     static const struct { const char *title; shell_page_t parent; } pages[] = {
+        [SHELL_MESSAGE] = {"消息原文", SHELL_AGENT},
         [SHELL_USAGE] = {"Agent 用量", SHELL_AGENT},
         [SHELL_SETTINGS] = {"设置", SHELL_HOME},
         [SHELL_WIFI] = {"Wi-Fi", SHELL_SETTINGS},
@@ -2320,6 +2414,9 @@ static void show_shell(shell_page_t page)
     lv_obj_set_scroll_dir(content, LV_DIR_VER);
     lv_obj_t *action;
     switch (page) {
+        case SHELL_MESSAGE:
+            render_message_page(content);
+            break;
         case SHELL_USAGE:
             usage_content = content;
             render_usage(content);
@@ -2343,6 +2440,10 @@ static void show_shell(shell_page_t page)
             lv_obj_add_event_cb(action, on_action, LV_EVENT_CLICKED, "wifi-setup");
             action = shell_button(content, tr("在设备上连接"), PANEL);
             lv_obj_add_event_cb(action, wifi_device_rescan, LV_EVENT_CLICKED, NULL);
+            if (saved_network_count) label(content, tr("已保存网络"), &font_small, DIM);
+            for (size_t i = 0; i < saved_network_count; ++i) {
+                label_width(label(content, saved_networks[i].ssid, &font_body, INK), LV_LABEL_LONG_WRAP);
+            }
             break;
         case SHELL_WIFI_DEVICE:
             if (wifi_device_scanning) {
@@ -2373,7 +2474,7 @@ static void show_shell(shell_page_t page)
                 lv_obj_set_style_pad_all(wifi_password, 8, 0);
                 lv_textarea_set_one_line(wifi_password, true);
                 lv_textarea_set_max_length(wifi_password, 63);
-                lv_textarea_set_placeholder_text(wifi_password, tr("输入密码"));
+                lv_textarea_set_placeholder_text(wifi_password, tr(has_saved_password() ? "留空用已存密码" : "输入密码"));
                 lv_textarea_set_password_mode(wifi_password, true);
                 lv_textarea_set_password_show_time(wifi_password, 0);
                 lv_obj_t *reveal = control(credentials, PANEL, true);
@@ -2526,6 +2627,8 @@ static void show_shell(shell_page_t page)
             studio_voice_button = shell_button(content, tr("开始录音"), ACCENT);
             studio_voice_label = lv_obj_get_child(studio_voice_button, 0);
             lv_obj_add_event_cb(studio_voice_button, note_record_toggle, LV_EVENT_CLICKED, NULL);
+            note_switch_button = shell_button(content, "", PANEL);
+            lv_obj_add_event_cb(note_switch_button, switch_note, LV_EVENT_CLICKED, NULL);
             lv_obj_t *controls = row(content);
 #if CONFIG_MAGEAI_ES3C40P
             studio_note_save = shell_button(controls, tr("保存"), PANEL);
@@ -2534,11 +2637,9 @@ static void show_shell(shell_page_t page)
             lv_obj_set_width(studio_note_history, lv_pct(31));
             lv_obj_add_event_cb(studio_note_save, note_save, LV_EVENT_CLICKED, NULL);
             lv_obj_add_event_cb(studio_note_history, note_open_history, LV_EVENT_CLICKED, NULL);
-#else
-            label_width(label(content, tr("保存速记需要 SD 卡槽"), &font_small, DIM), LV_LABEL_LONG_WRAP);
 #endif
             studio_note_discard = shell_button(controls, tr("丢弃"), BAD_SOFT);
-            lv_obj_set_width(studio_note_discard, lv_pct(31));
+            lv_obj_set_width(studio_note_discard, lv_pct(SCREEN_W == 240 ? 100 : 31));
             lv_obj_add_event_cb(studio_note_discard, note_discard, LV_EVENT_CLICKED, NULL);
             studio_note_status = label(content, "", &font_small, DIM);
             label_width(studio_note_status, LV_LABEL_LONG_WRAP);
@@ -2576,17 +2677,27 @@ static void show_shell(shell_page_t page)
             detail(content, studio_text(studio_app, "title"), studio_text(studio_app, "description"));
             const cJSON *saved = installed_package(studio_slug);
             const int version = cJSON_GetObjectItemCaseSensitive(studio_app, "version")->valueint;
+            const cJSON *local = cJSON_GetObjectItemCaseSensitive(saved, "version");
+            const int installed_version = cJSON_IsNumber(local) ? local->valueint : 0;
             char number[16];
             snprintf(number, sizeof(number), "%d", version);
             detail(content, tr("版本"), number);
+            if (installed_tab) {
+                label_width(label(content, tr("在「浏览」查看市场更新，本地应用请重新导入。"), &font_small, DIM),
+                    LV_LABEL_LONG_WRAP);
+            } else if (saved) {
+                snprintf(number, sizeof(number), "%d", installed_version);
+                detail(content, tr("已安装"), number);
+                if (installed_version == version) label(content, tr("已是最新版本"), &font_small, GOOD);
+            }
+            if (!saved || (!installed_tab && installed_version < version)) {
+                action = shell_button(content, tr(saved ? "更新" : "安装"), ACCENT);
+                lv_obj_add_event_cb(action, change_studio_install, LV_EVENT_CLICKED, (void *)1);
+            }
             if (saved) {
                 nav_action(shell_button(content, tr("打开"), ACCENT), SHELL_STUDIO_RUN);
                 action = shell_button(content, tr("卸载"), BAD_SOFT);
                 lv_obj_add_event_cb(action, change_studio_install, LV_EVENT_CLICKED, NULL);
-            }
-            if (!saved || cJSON_GetObjectItemCaseSensitive(saved, "version")->valueint != version) {
-                action = shell_button(content, tr(saved ? "更新" : "安装"), ACCENT);
-                lv_obj_add_event_cb(action, change_studio_install, LV_EVENT_CLICKED, (void *)1);
             }
             break;
         }
@@ -2640,7 +2751,7 @@ void board_screen_settings(bool open)
 bool board_screen_has_unsaved_text(void)
 {
     if (!state_label || !lvgl_port_lock(0)) return true;
-    const bool unsaved = studio_note_length || (choice_entry && lv_textarea_get_text(choice_entry)[0]);
+    const bool unsaved = notes.count || (choice_entry && lv_textarea_get_text(choice_entry)[0]);
     lvgl_port_unlock();
     return unsaved;
 }
@@ -2657,6 +2768,8 @@ void board_screen_wifi_network(const char *ssid)
 {
     if (!shell || !lvgl_port_lock(0)) return;
     strlcpy(connected_ssid, ssid ? ssid : "", sizeof(connected_ssid));
+    saved_network_count = board_wifi_saved_networks(saved_networks, BOARD_KNOWN_NETWORKS);
+    if (shell_page == SHELL_WIFI && !wifi_setup_panel) show_shell(SHELL_WIFI);
     update_network_labels();
     lvgl_port_unlock();
 }
@@ -2739,7 +2852,7 @@ static void create_ui(void)
     font_body.base_line = 4;
     font_title.line_height = 23;
     font_title.base_line = 5;
-    font_body.fallback = &mageai_kana_14;
+    font_body.fallback = &relay_symbols;
     font_small.fallback = &font_body;
     font_title.fallback = &font_body;
     font_chat_bold = mageai_cjk_14_bold;
@@ -3479,7 +3592,7 @@ static void add_session(lv_obj_t *parent, const cJSON *record)
     lv_obj_set_style_pad_hor(pill, 6, 0);
     lv_obj_set_style_pad_ver(pill, 2, 0);
     dot(pill, 5, color);
-    label(pill, tr(turn_label(state)), &font_small, color);
+    label(pill, tr(!state[0] || !strcmp(state, "unknown") ? "待查询" : turn_label(state)), &font_small, color);
     label(end, "›", &font_title, DIM);
     char *id = strdup(field(record, "id"));
     if (id) {
@@ -3572,6 +3685,37 @@ static bool chat_spans_fit(const chat_markdown_t *rich)
 #endif
 }
 
+static void read_more(lv_event_t *event)
+{
+    if (reading_id[0] || recording_active || transcription_pending || shell_page != SHELL_AGENT) return;
+    const char *id = lv_event_get_user_data(event);
+    char command[sizeof(visible_session_id) + sizeof("read-more ")];
+    snprintf(command, sizeof(command), "read-more %s", visible_session_id);
+    if (!post(command)) {
+        show_toast("请稍等", "请稍后重试。", WARN_SOFT);
+        return;
+    }
+    strlcpy(reading_id, id, sizeof(reading_id));
+    show_toast("正在加载原文", NULL, SOFT);
+}
+
+void board_screen_message_result(const char *session, const cJSON *messages)
+{
+    if (!state_label || !lvgl_port_lock(0)) return;
+    if (reading_id[0] && shell_page == SHELL_AGENT && visible_view == VIEW_HISTORY &&
+        !strcmp(session, visible_session_id)) {
+        const char *text = message_expanded(visible_items, messages, reading_id);
+        reading_id[0] = 0;
+        if (text && !recording_active && !transcription_pending && (reading_text = strdup(text))) {
+            reading_page = 0;
+            show_shell(SHELL_MESSAGE);
+        } else {
+            show_toast("无法展开消息", "请稍后重试或在工作站查看。", WARN_SOFT);
+        }
+    }
+    lvgl_port_unlock();
+}
+
 static lv_obj_t *add_message(const cJSON *record)
 {
     const char *role = field(record, "role");
@@ -3612,6 +3756,14 @@ static lv_obj_t *add_message(const cJSON *record)
     chat_markdown_free(&rich);
     if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(record, "truncated"))) {
         lv_span_set_text_static(lv_spangroup_add_span(message), "…");
+        const char *id = field(record, "id");
+        if (id[0] && strlen(id) < sizeof(reading_id) && board_wifi_full_history_available()) {
+            lv_obj_t *more = control(item, PANEL, true);
+            label(more, tr("展开消息"), &font_body, INK);
+            lv_obj_add_event_cb(more, read_more, LV_EVENT_CLICKED, (void *)id);
+        } else {
+            label_width(label(item, tr("其余内容请在工作站查看"), &font_small, DIM), LV_LABEL_LONG_WRAP);
+        }
     }
     lv_spangroup_refresh(message);
     return item;
@@ -3724,6 +3876,8 @@ void board_screen_navigate(const char *session)
         return;
     }
 
+    reading_id[0] = 0;
+    if (shell_page == SHELL_MESSAGE) show_shell(SHELL_AGENT);
     if (visible_view == VIEW_SESSIONS) {
         cJSON_Delete(home_cache);
         home_cache = visible_items;
@@ -3938,7 +4092,8 @@ void board_screen_wifi_setup(const char *ssid, const char *password)
     lv_obj_set_style_bg_color(wifi_setup_panel, lv_color_hex(PAPER), 0);
     lv_obj_set_style_bg_opa(wifi_setup_panel, LV_OPA_COVER, 0);
     lv_obj_set_style_text_color(wifi_setup_panel, lv_color_hex(INK), 0);
-    lv_obj_set_style_pad_row(wifi_setup_panel, 12, 0);
+    const bool compact = SCREEN_W == 240;
+    lv_obj_set_style_pad_row(wifi_setup_panel, compact ? 4 : 12, 0);
     lv_obj_set_style_pad_hor(wifi_setup_panel, 12, 0);
     lv_obj_set_flex_flow(wifi_setup_panel, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(wifi_setup_panel, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
@@ -3951,21 +4106,20 @@ void board_screen_wifi_setup(const char *ssid, const char *password)
     lv_obj_t *back = control(nav, PAPER, false);
     label(back, LV_SYMBOL_LEFT, &lv_font_montserrat_14, INK);
     lv_obj_add_event_cb(back, on_action, LV_EVENT_CLICKED, "wifi-setup");
-    label(nav, tr("手机配网"), &font_title, INK);
+    label(back, tr("退出配网"), &font_body, INK);
     lv_obj_t *prompt = lv_label_create(wifi_setup_panel);
-    lv_obj_set_style_text_font(prompt, &font_body, 0);
-    lv_label_set_text(prompt, tr("手机扫码连接配网热点"));
+    lv_obj_set_style_text_font(prompt, compact ? &font_small : &font_body, 0);
+    lv_label_set_text(prompt, tr("用系统相机扫码加入热点"));
     label_width(prompt, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_align(prompt, LV_TEXT_ALIGN_CENTER, 0);
     char payload[84];
     snprintf(payload, sizeof(payload), "WIFI:T:WPA;S:%s;P:%s;;", ssid, password);
-    draw_qr(wifi_setup_panel, payload, 176, 8);
+    draw_qr(wifi_setup_panel, payload, compact ? 116 : 174, compact ? 16 : 24);
 
     lv_obj_t *fallback = lv_label_create(wifi_setup_panel);
-    lv_obj_set_style_text_font(fallback, &font_body, 0);
+    lv_obj_set_style_text_font(fallback, compact ? &font_small : &font_body, 0);
     lv_obj_set_style_text_align(fallback, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_text_fmt(fallback, tr("%s\n密码：%s\n192.168.4.1"), ssid, password);
-    button(wifi_setup_panel, tr("退出配网"), "wifi-setup");
     lvgl_port_unlock();
 }
 
@@ -4005,6 +4159,8 @@ void board_screen_pairing(const char *code)
 // Called under the LVGL lock only for a revoked binding, never for a lost connection.
 static void clear_workstation_view(void)
 {
+    reading_id[0] = 0;
+    if (shell_page == SHELL_MESSAGE) show_shell(SHELL_AGENT);
     workstation_reachable = workstation_bound = false;
     clear_pending_view();
     close_approval_confirmation(NULL);
@@ -4124,21 +4280,30 @@ void board_screen_status(const char *status, const char *detail)
         voice_refresh_pending = choice_entry && shell_page == SHELL_AGENT;
     } else if (!strcmp(status, "studio-draft-ready")) {
         reset_voice_controls();
-        if (detail) board_screen_note_append(detail);
         dismiss_toast();
+        // The single-shot serial command has no preceding note-recording event.
+        if (detail && *detail && note_available() && note_begin(&notes)) {
+            const bool saved = note_append(&notes, detail, note_allocate);
+            note_finish(&notes, !saved);
+            reset_note_controls();
+            if (!saved) show_toast("转写未完成", "请重新录音。", WARN_SOFT);
+        } else {
+            show_toast("请稍等", "请稍后重试。", WARN_SOFT);
+        }
         voice_presented_us = 0;
         voice_refresh_pending = shell_page == SHELL_STUDIO_VOICE;
     } else if (!strcmp(status, "note-recording")) {
-        studio_note_recording = true;
-        studio_note_interrupted = false;
+        studio_note_recording = note_begin(&notes);
+        reset_note_controls();
     } else if (!strcmp(status, "note-finalizing")) {
         studio_note_recording = false;
         studio_note_finalizing = true;
     } else if (!strcmp(status, "note-complete") || !strcmp(status, "note-interrupted")) {
         studio_note_recording = studio_note_finalizing = false;
-        studio_note_interrupted = !strcmp(status, "note-interrupted");
-        studio_note_page = 0;
-        if (studio_note_view && studio_voice_button) lv_obj_scroll_to_y(studio_note_view, 0, LV_ANIM_OFF);
+        const bool empty = !note_current(&notes)->length;
+        note_finish(&notes, !strcmp(status, "note-interrupted"));
+        reset_note_controls();
+        if (empty && studio_voice_button) show_toast("转写未完成", "请重新录音。", WARN_SOFT);
     } else if (!strcmp(status, "studio-voice-unavailable")) {
         if (recording_active || transcription_pending) set_turn_status("请重试", WARN);
         reset_voice_controls();
@@ -4260,6 +4425,7 @@ void board_screen_status(const char *status, const char *detail)
         reset_voice_controls();
         set_turn_status("就绪", GOOD);
     } else if (!strcmp(status, "link-timeout")) {
+        reading_id[0] = 0;
         workstation_reachable = false;
         if (pending_view == VIEW_HISTORY && pending_matches_view() && turn_access == SESSION_RECHECK) {
             set_session_access(SESSION_RECHECK);

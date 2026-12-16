@@ -31,6 +31,7 @@ typedef struct {
 
 esp_err_t board_wifi_init(void);
 bool board_wifi_configured(void);
+bool board_wifi_full_history_available(void);
 bool board_wifi_unpaired(void);
 bool board_wifi_online(void);
 bool board_wifi_ip(char *address, size_t capacity);
@@ -41,6 +42,7 @@ esp_err_t board_wifi_clear(void);
 bool board_wifi_has_network(void);
 void board_wifi_remember_connected(void);
 size_t board_wifi_known_count(void);
+size_t board_wifi_saved_networks(board_wifi_network_t *networks, size_t capacity);
 bool board_wifi_setup_active(void);
 typedef struct {
     char ssid[24];
@@ -51,6 +53,7 @@ esp_err_t board_wifi_setup_stop(void);
 const char *board_wifi_setup_poll(char *message, size_t capacity);
 esp_err_t board_wifi_device_scan(void);
 bool board_wifi_device_scan_result(board_wifi_network_t *networks, size_t *count);
+// NULL requests the saved password for a previously secured network.
 esp_err_t board_wifi_device_connect(const char *ssid, const char *password);
 
 // On success the worker owns pcm and retains stream. The caller owns returned data.

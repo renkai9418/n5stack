@@ -9,19 +9,24 @@
     body { margin: 0; background: #101313; color: #ecf5f0; font: 16px system-ui, sans-serif; }
     main { max-width: 27rem; margin: 12vh auto 0; padding: 0 1.25rem 2rem; }
     h1 { margin: 0 0 1.5rem; font-size: 1.65rem; }
-    label, button, input { display: block; box-sizing: border-box; }
-    input, button { font: inherit; width: 100%; min-height: 44px; border-radius: .5rem; }
-    input { margin: .5rem 0 1rem; padding: .55rem; background: #1f2523; color: inherit; }
+    label, button, input, select { display: block; box-sizing: border-box; }
+    input, button, select { font: inherit; width: 100%; min-height: 44px; border-radius: .5rem; }
+    input, select { margin: .5rem 0 1rem; padding: .55rem; background: #1f2523; color: inherit; }
     button { border: 0; background: #9ce8ca; color: #10251d; font-weight: 650; }
     button:disabled { opacity: .55; }
     :focus-visible { outline: 2px solid #9ce8ca; outline-offset: 3px; }
-    #status { min-height: 1.5em; }
+    #status { min-height: 1.5em; line-height: 1.55; }
+    #limit { color: #aac0b7; margin: -.5rem 0 1rem; font-size: .875rem; }
+    [hidden] { display: none; }
 </style>
 <main>
     <h1 id="heading">Import app</h1>
     <form id="upload">
+        <label id="source-label" for="source">Source</label>
+        <select id="source"><option value="file"></option><option value="reader"></option><option value="timer"></option></select>
         <label id="file-label" for="package">JSON app package</label>
         <input id="package" type="file" accept=".json,application/json" required>
+        <p id="limit"></p>
         <button id="send" type="submit">Send to device</button>
     </form>
     <p id="status" role="status"></p>
@@ -29,6 +34,14 @@
 <script>
     const messages = {
         en: {
+            source: 'Choose an app', local: 'From a file', reader: 'Relay quick guide', timer: '5-minute break',
+            limit: 'UTF-8 JSON · 1–6000 bytes', renewed: 'Reconnected. Check the app and tap Send again.',
+            json: 'Choose a valid UTF-8 JSON object.', slug: 'slug must have 2–32 lowercase letters, numbers or hyphens and start with a letter.',
+            version: 'version must be an integer from 1 to 1000000, without quotes.',
+            name: 'title is required and must fit in 72 bytes.', description: 'description must fit in 360 bytes.',
+            kind: 'Check kind and slug. This device supports page, reader, timer and tile-stack.',
+            content: 'Check content (1–1200 bytes), pages (2–8, up to 360 bytes each) or seconds (5–7200).',
+            pages: ['Open Agent Link and select a session. Hold to talk and release to transcribe.', 'Review the draft. Only Send submits it. Discard removes it from the device.'],
             title: 'Import app', file: 'JSON app package', send: 'Send to device',
             sending: 'Sending…', confirm: 'Confirm the installation on your device.',
             invalid: 'This app package is invalid or incompatible with this device.',
@@ -37,6 +50,14 @@
             failed: 'Could not send the app. Open Import on your device and try again.'
         },
         zh: {
+            source: '选择应用', local: '从文件导入', reader: '声递快速指南', timer: '休息 5 分钟',
+            limit: 'UTF-8 编码的 JSON 文件，1 至 6000 字节', renewed: '已重新连接设备。请核对应用后再次点「发送到设备」。',
+            json: '请选择有效的 UTF-8 JSON 文件，最外层应为对象。', slug: 'slug 要用小写字母开头，限 2 至 32 位小写字母、数字或短横线。',
+            version: 'version 必须是 1 至 1000000 的整数，请去掉引号和小数点。',
+            name: '请填写 title，最多 72 字节。', description: 'description 不能超过 360 字节。',
+            kind: '请检查 kind 和 slug。设备支持 page、reader、timer 和 tile-stack。',
+            content: '请按应用类型检查 content（1 至 1200 字节）、pages（2 至 8 页，每页最多 360 字节）或 seconds（5 至 7200 秒）。',
+            pages: ['进入 Agent Link，选择已授权的会话。按住说话，松手后等待转写。', '先核对草稿，点「发送」才会提交。点「放弃」可清除这份草稿。'],
             title: '导入应用', file: 'JSON 应用包', send: '发送到设备',
             sending: '正在发送…', confirm: '请在设备上确认安装。',
             invalid: '应用包无效或与此设备不兼容。', large: '应用包过大。',
@@ -44,6 +65,14 @@
             failed: '发送失败。请在设备上重新打开导入后再试。'
         },
         ja: {
+            source: 'アプリの選択', local: 'ファイルから読み込む', reader: 'Relay クイックガイド', timer: '5 分休憩',
+            limit: 'UTF-8 JSON・1～6000 バイト', renewed: '再接続しました。アプリを確認し、再度送信してください。',
+            json: '有効な UTF-8 JSON オブジェクトを選択してください。', slug: 'slug は英小文字で始まる英小文字、数字、ハイフンの 2～32 文字です。',
+            version: 'version は引用符なしで 1～1000000 の整数を指定してください。',
+            name: 'title は必須です。72 バイト以内で入力してください。', description: 'description は 360 バイト以内です。',
+            kind: 'kind と slug を確認してください。page、reader、timer、tile-stack に対応しています。',
+            content: 'content（1～1200 バイト）、pages（2～8 ページ、各 360 バイト以内）、seconds（5～7200）を確認してください。',
+            pages: ['Agent Link でセッションを選び、長押しして話します。離すと文字起こしが始まります。', '下書きを確認し、送信を押すと送信されます。破棄すると下書きが消えます。'],
             title: 'アプリのインポート', file: 'JSON アプリパッケージ', send: 'デバイスに送信',
             sending: '送信中…', confirm: 'デバイスでインストールを確認してください。',
             invalid: 'パッケージが無効か、デバイスに対応していません。', large: 'パッケージが大きすぎます。',
@@ -57,34 +86,78 @@
     const file = document.getElementById('package');
     const send = document.getElementById('send');
     const status = document.getElementById('status');
-    const session = document.querySelector('meta[name="mageai-import-session"]').content;
+    let session = document.querySelector('meta[name="mageai-import-session"]').content;
     document.documentElement.lang = messages[language] ? language : 'en';
     document.title = `${language === 'zh' ? '声递' : 'Relay'} · ${copy.title}`;
     document.getElementById('heading').textContent = copy.title;
     document.getElementById('file-label').textContent = copy.file;
     send.textContent = copy.send;
 
+    const source = document.getElementById('source');
+    document.getElementById('source-label').textContent = copy.source;
+    document.getElementById('limit').textContent = copy.limit;
+    for (const option of source.options) option.textContent = option.value === 'file' ? copy.local : copy[option.value];
+    source.addEventListener('change', () => {
+        file.required = source.value === 'file';
+        file.hidden = document.getElementById('file-label').hidden = !file.required;
+        document.getElementById('limit').hidden = !file.required;
+        status.textContent = '';
+    });
+
+    function selectedPackage() {
+        if (source.value === 'file') return file.files[0];
+        const guide = source.value === 'reader';
+        return new Blob([JSON.stringify({
+            slug: guide ? 'relay-quick-guide' : 'relay-break-timer', version: 1,
+            title: copy[source.value], kind: source.value,
+            ...(guide ? { pages: copy.pages } : { seconds: 300 })
+        })], { type: 'application/json' });
+    }
+
     form.addEventListener('submit', async event => {
         event.preventDefault();
-        send.disabled = true;
+        if (send.disabled) return;
+        const body = selectedPackage();
+        if (!body || !body.size || body.size > 6000) {
+            status.textContent = copy.limit;
+            return;
+        }
+        source.disabled = file.disabled = send.disabled = true;
         status.textContent = copy.sending;
         try {
             const response = await fetch(location.pathname, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'X-MageAI-Import': session },
-                body: file.files[0]
+                redirect: 'error', body
             });
             if (response.status === 202) {
                 form.hidden = true;
                 status.textContent = copy.confirm;
                 return;
             }
-            const errors = { 400: copy.invalid, 403: copy.expired, 409: copy.busy, 413: copy.large };
+            if (response.status === 403) {
+                // Keep the selection, but never replay a file across import sessions automatically.
+                const page = await fetch(location.pathname, { cache: 'no-store', redirect: 'error' });
+                const next = page.headers.get('X-MageAI-Import');
+                if (page.ok && /^[0-9a-f]{8}$/.test(next) && next !== session) {
+                    session = next;
+                    status.textContent = copy.renewed;
+                } else status.textContent = copy.expired;
+                return;
+            }
+            if (response.status === 400) {
+                const reason = await response.text();
+                status.textContent = reason === 'title' ? copy.name :
+                    ['json', 'slug', 'version', 'description', 'content', 'kind'].includes(reason) ? copy[reason] : copy.invalid;
+                return;
+            }
+            const errors = { 404: copy.expired, 409: copy.busy, 413: copy.large };
             status.textContent = errors[response.status] || copy.failed;
         } catch {
             status.textContent = copy.failed;
+        } finally {
+            if (!form.hidden) source.disabled = file.disabled = send.disabled = false;
         }
-        send.disabled = false;
     });
 </script>
 </html>

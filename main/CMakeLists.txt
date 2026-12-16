@@ -3,9 +3,9 @@ set(dependencies json vfs esp_driver_usb_serial_jtag esp_driver_uart esp_driver_
 
 if(CONFIG_MAGEAI_DISPLAY_BOARD)
     list(APPEND sources "board_battery.c" "es3c40p_screen.c" "es3c40p_strings.c" "es3c40p_audio.c" "es3c40p_wifi.c" "es3c40p_portal.c"
-        "es3c40p_relay.c" "relay_e2ee.c" "mageai_studio.c" "mageai_pairing.c" "mageai_app_import.c" "tile_stack.c" "chat_markdown.c"
+        "es3c40p_relay.c" "relay_e2ee.c" "mageai_studio.c" "mageai_pairing.c" "mageai_app_import.c" "app_package.c" "tile_stack.c" "chat_markdown.c"
         "third_party/md4c/md4c.c" "fonts/mageai_cjk_11.c" "fonts/mageai_cjk_14.c" "fonts/mageai_cjk_14_bold.c"
-        "fonts/mageai_cjk_17.c" "fonts/mageai_kana_14.c" "fonts/mageai_chat_mono.c")
+        "fonts/mageai_cjk_17.c" "fonts/mageai_kana_14.c" "fonts/relay_symbols.c" "fonts/mageai_chat_mono.c")
     set(app_import_page EMBED_TXTFILES "app_import.html")
 endif()
 

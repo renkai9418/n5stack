@@ -147,10 +147,11 @@ static cJSON *read_response(esp_http_client_handle_t client, studio_result_t *re
     free(bytes);
     const cJSON *error = cJSON_GetObjectItemCaseSensitive(data, "error");
     const char *code = cJSON_IsString(error) ? error->valuestring : NULL;
-    if (status == 200 && cJSON_IsObject(data) && (result->kind != STUDIO_VOICE || !code || !code[0])) {
+    const bool speech = result->kind == STUDIO_VOICE || result->kind == STUDIO_NOTE;
+    if (status == 200 && cJSON_IsObject(data) && (!speech || !code || !code[0])) {
         return data;
     }
-    if (result->kind == STUDIO_VOICE) {
+    if (speech) {
         const bool interrupted = err != ESP_ERR_INVALID_SIZE && (err != ESP_OK || (status == 200 && !data));
         code = voice_response_error(status, code, interrupted);
     }
@@ -217,11 +218,7 @@ static void perform(const studio_job_t *job, studio_result_t *result)
     }
     if (voice) {
         esp_http_client_set_header(client, "Content-Type", "application/vnd.mageai.opus");
-        esp_err_t opened = studio_open(client, -1, true);
-        if (job->kind == STUDIO_NOTE && reused && opened != ESP_OK) {
-            esp_http_client_close(client);
-            opened = studio_open(client, -1, true);
-        }
+        const esp_err_t opened = studio_open(client, -1, true);
         if (opened == ESP_OK) {
             result->connected_us = esp_timer_get_time();
             if (stream_audio(client, job->stream, result)) {
@@ -267,10 +264,11 @@ static void perform_voice(const studio_job_t *job, studio_result_t *result)
 {
     voice_retry_t retry = {0};
     for (;;) {
-        if (atomic_load(&job->stream->cancelled) || board_wifi_unpaired()) return;
-        *result = (studio_result_t){.kind = STUDIO_VOICE};
+        if (atomic_load(&job->stream->cancelled) || (job->kind == STUDIO_VOICE && board_wifi_unpaired())) return;
+        *result = (studio_result_t){.kind = job->kind};
         perform(job, result);
-        if (result->data || atomic_load(&job->stream->cancelled) || board_wifi_unpaired()) return;
+        if (result->data || atomic_load(&job->stream->cancelled) ||
+            (job->kind == STUDIO_VOICE && board_wifi_unpaired())) return;
         if (!board_wifi_online()) {
             strlcpy(result->error, "wifi-offline", sizeof(result->error));
             return;
@@ -296,13 +294,8 @@ static void studio_task(void *arg)
         }
         studio_result_t result = {.kind = job.kind};
         strlcpy(result.slug, job.slug, sizeof(result.slug));
-        if (job.kind == STUDIO_VOICE) perform_voice(&job, &result);
+        if (job.kind == STUDIO_VOICE || job.kind == STUDIO_NOTE) perform_voice(&job, &result);
         else perform(&job, &result);
-        for (unsigned retry = 0; job.kind == STUDIO_NOTE && retry < 2 && !result.data &&
-            !strcmp(result.error, "voice-busy"); ++retry) {
-            vTaskDelay(pdMS_TO_TICKS(2000U << retry));
-            perform(&job, &result);
-        }
         if (job.kind == STUDIO_WARM) {
             cJSON_Delete(result.data);
             continue;

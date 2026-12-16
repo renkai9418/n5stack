@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "es3c40p.h"
 #include "esp_http_server.h"
@@ -12,7 +13,6 @@
 #define APP_IMPORT_PORT 8080
 #define APP_IMPORT_ROUTE "/import"
 #define SESSION_MARKER "__MAGEAI_IMPORT_SESSION__"
-#define APP_PACKAGE_BYTES 6000
 
 extern const char import_page[] asm("_binary_app_import_html_start");
 
@@ -27,82 +27,16 @@ static struct {
     size_t used;
 } usb;
 
-static const char *string_field(const cJSON *app, const char *name)
-{
-    const cJSON *item = cJSON_GetObjectItemCaseSensitive(app, name);
-    return cJSON_IsString(item) ? item->valuestring : "";
-}
+typedef enum { IMPORT_PENDING, IMPORT_BUSY, IMPORT_INVALID } import_result_t;
 
-bool board_app_package_valid(const cJSON *app)
+static import_result_t offer_package(unsigned session, char *body, size_t size, const char **reason)
 {
-    const char *slug = string_field(app, "slug");
-    const char *title = string_field(app, "title");
-    const cJSON *version = cJSON_GetObjectItemCaseSensitive(app, "version");
-    if (!cJSON_IsObject(app) || !slug[0] || strlen(slug) > 32 || !title[0] || strlen(title) > 72 ||
-        !cJSON_IsNumber(version) || version->valueint < 1) return false;
-    const char *kind = string_field(app, "kind");
-    if (!strcmp(kind, "page")) {
-        const char *content = string_field(app, "content");
-        return content[0] && strlen(content) <= 1200;
-    }
-    if (!strcmp(kind, "tile-stack")) return true;
-    if (!strcmp(kind, "merge-2048")) return !strcmp(slug, "mageai-2048");
-#if CONFIG_MAGEAI_ES3C40P
-    if (!strcmp(kind, "sd-text")) return !strcmp(slug, "mageai-sd-text");
-    if (!strcmp(kind, "sd-images")) return !strcmp(slug, "mageai-sd-images");
-#endif
-    if (!strcmp(kind, "reader")) {
-        const cJSON *pages = cJSON_GetObjectItemCaseSensitive(app, "pages");
-        const int count = cJSON_GetArraySize(pages);
-        if (!cJSON_IsArray(pages) || count < 2 || count > 8) return false;
-        const cJSON *page;
-        cJSON_ArrayForEach(page, pages) {
-            if (!cJSON_IsString(page) || !page->valuestring[0] || strlen(page->valuestring) > 360) return false;
-        }
-        return true;
-    }
-    const cJSON *seconds = cJSON_GetObjectItemCaseSensitive(app, "seconds");
-    return !strcmp(kind, "timer") && cJSON_IsNumber(seconds) && seconds->valueint >= 5 && seconds->valueint <= 7200;
-}
-
-static bool package_depth_valid(const char *body, size_t size)
-{
-    // Bound recursion before cJSON parses an untrusted package on the device stack.
-    int depth = 0;
-    bool quoted = false;
-    for (size_t i = 0; i < size; ++i) {
-        const char ch = body[i];
-        if (ch == '"') quoted = !quoted;
-        else if (quoted && ch == '\\') ++i;
-        else if (!quoted && (ch == '{' || ch == '[') && ++depth > 8) return false;
-        else if (!quoted && (ch == '}' || ch == ']') && --depth < 0) return false;
-    }
-    return depth == 0 && !quoted;
-}
-
-static bool import_manifest_valid(const cJSON *app)
-{
-    if (!board_app_package_valid(app) || strlen(string_field(app, "description")) > 360) return false;
-    const char *slug = string_field(app, "slug");
-    if (slug[0] < 'a' || slug[0] > 'z' || !slug[1]) return false;
-    for (const char *p = slug + 1; *p; ++p) {
-        if ((*p < 'a' || *p > 'z') && (*p < '0' || *p > '9') && *p != '-') return false;
-    }
-    const cJSON *version = cJSON_GetObjectItemCaseSensitive(app, "version");
-    return version->valueint <= 1000000 && version->valuedouble == version->valueint;
-}
-
-typedef enum { IMPORT_INVALID, IMPORT_BUSY, IMPORT_PENDING } import_result_t;
-
-static import_result_t offer_package(unsigned session, char *body, size_t size)
-{
-    if (memchr(body, '\0', size) || !package_depth_valid(body, size)) return IMPORT_INVALID;
-    body[size] = '\0';
-    cJSON *app = cJSON_ParseWithLengthOpts(body, size + 1, NULL, true);
-    const bool valid = import_manifest_valid(app);
-    if (valid && board_screen_app_import_preview(session, app)) return IMPORT_PENDING;
+    cJSON *app;
+    *reason = board_app_package_parse(body, size, &app);
+    if (*reason) return IMPORT_INVALID;
+    if (board_screen_app_import_preview(session, app)) return IMPORT_PENDING;
     cJSON_Delete(app);
-    return valid ? IMPORT_BUSY : IMPORT_INVALID;
+    return IMPORT_BUSY;
 }
 
 static bool allowed(httpd_req_t *req)
@@ -129,6 +63,7 @@ static esp_err_t page(httpd_req_t *req)
     memcpy(html + prefix + token_length, suffix, length - prefix - token_length);
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "X-MageAI-Import", token);
     httpd_resp_set_hdr(req, "Content-Security-Policy", "default-src 'none'; connect-src 'self'; "
         "script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'");
     esp_err_t err = httpd_resp_send(req, html, length);
@@ -142,9 +77,11 @@ static esp_err_t upload(httpd_req_t *req)
     char submitted_token[sizeof(token)];
     if (httpd_req_get_hdr_value_str(req, "X-MageAI-Import", submitted_token, sizeof(submitted_token)) != ESP_OK ||
         strcmp(submitted_token, token)) return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, NULL);
-    char type[sizeof("application/json")];
+    char type[80];
     if (!req->content_len || httpd_req_get_hdr_value_str(req, "Content-Type", type, sizeof(type)) != ESP_OK ||
-        strcmp(type, "application/json")) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, NULL);
+        strncasecmp(type, "application/json", 16) || (type[16] && type[16] != ';')) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "type");
+    }
     if (req->content_len > APP_PACKAGE_BYTES) {
         httpd_resp_set_status(req, "413 Content Too Large");
         return httpd_resp_sendstr(req, "Package too large");
@@ -157,11 +94,17 @@ static esp_err_t upload(httpd_req_t *req)
         if (n <= 0) break;
         read += n;
     }
-    const bool complete = read == req->content_len;
-    const import_result_t result = complete ? offer_package(active_session, body, read) : IMPORT_INVALID;
+    if (read != req->content_len) {
+        free(body);
+        return ESP_FAIL;
+    }
+    const char *reason;
+    const import_result_t result = offer_package(active_session, body, read, &reason);
     free(body);
-    if (!complete) return ESP_FAIL;
-    if (result == IMPORT_INVALID) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, NULL);
+    if (result == IMPORT_INVALID) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return httpd_resp_sendstr(req, reason);
+    }
     if (result == IMPORT_BUSY) {
         httpd_resp_set_status(req, "409 Conflict");
         return httpd_resp_sendstr(req, "Check the device");
@@ -256,8 +199,9 @@ const char *board_app_import_serial(const char *line)
     }
     usb.used += decoded;
     if (usb.used < usb.size) return "app-import-more";
-    const import_result_t result = offer_package(session, usb.body, usb.used);
+    const char *reason;
+    const import_result_t result = offer_package(session, usb.body, usb.used, &reason);
     clear_usb();
     return result == IMPORT_PENDING ? "app-import-pending" :
-        result == IMPORT_INVALID ? "app-import-invalid" : "app-import-busy";
+        result == IMPORT_BUSY ? "app-import-busy" : "app-import-invalid";
 }

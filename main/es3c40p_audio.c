@@ -235,14 +235,14 @@ static esp_err_t record_streams(board_voice_stream_t *stream, board_voice_segmen
     }
     unsigned total = 0;
     for (;;) {
-        result = record_opus(stream, submit ? NOTE_SEGMENT_BYTES : BOARD_AUDIO_MAX_BYTES);
+        // The Studio worker retains this segment and can upload each published
+        // packet while the microphone is still collecting the rest of it.
+        if (submit && !submit(stream)) result = ESP_ERR_TIMEOUT;
+        else result = record_opus(stream, submit ? NOTE_SEGMENT_BYTES : BOARD_AUDIO_MAX_BYTES);
         const bool cancelled = atomic_load(&stream->cancelled);
         stream->complete = result == ESP_OK && !cancelled;
         total += stream->samples;
         atomic_store(&stream->finished, true);
-        if (submit && stream->complete && stream->samples >= BOARD_AUDIO_RATE / 4 && !submit(stream)) {
-            result = ESP_ERR_TIMEOUT;
-        }
         board_voice_stream_release(stream);
         if (!submit || result != ESP_OK || cancelled || atomic_load(&released) || total >= NOTE_MAX_SAMPLES) break;
         stream = board_voice_stream_create();

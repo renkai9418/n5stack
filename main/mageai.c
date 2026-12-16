@@ -311,7 +311,7 @@ static bool request_audio(const char *action, const char *text, uint8_t *pcm, si
     }
     waiting_wifi_poll = waiting_wifi && quiet;
     waiting_list = !strcmp(action, "list");
-    waiting_view = waiting_list || !strcmp(action, "history") ||
+    waiting_view = waiting_list || !strcmp(action, "history") || !strcmp(action, "read-more") ||
         !strcmp(action, "ping") || !strcmp(action, "receipt");
     strlcpy(waiting_session, session, sizeof(waiting_session));
     waiting_transcript = strcmp(action, "transcribe") == 0;
@@ -823,8 +823,9 @@ static void command(const char *line)
     } else if (!strcmp(line, "wifi-device-submit")) {
         char ssid[33];
         char password[64];
-        if (board_screen_wifi_credentials(ssid, password)) {
-            const esp_err_t err = board_wifi_device_connect(ssid, password);
+        bool use_saved = false;
+        if (board_screen_wifi_credentials(ssid, password, &use_saved)) {
+            const esp_err_t err = board_wifi_device_connect(ssid, use_saved ? NULL : password);
             memset(password, 0, sizeof(password));
             status(err == ESP_OK ? "wifi-device-connecting" : "wifi-device-failed",
                 err == ESP_OK ? NULL : "连接失败，请检查密码");
@@ -945,7 +946,8 @@ static void command(const char *line)
             status("studio-voice-unavailable", board_wifi_online() ? "device-unauthorized" : "wifi-offline");
             return;
         }
-        if (capture_active || note_active || (!diagnostic && (studio_transcript_pending ||
+        if (capture_active || note_active || (standalone && !board_screen_note_can_start()) ||
+            (!diagnostic && (studio_transcript_pending ||
             (waiting_for && !waiting_wifi_poll && !standalone) ||
             deferred_wifi_command || deferred_wifi_choice[0] ||
             board_wifi_setup_active()))) {
@@ -1247,6 +1249,7 @@ static void setup_board(void)
         status("wifi-error", esp_err_to_name(err));
     } else {
         if (board_studio_init() != ESP_OK) status("studio-unavailable", NULL);
+        board_screen_wifi_network(NULL);
         board_screen_load_preferences();
         if (board_wifi_has_network()) status("wifi-connecting", "Connecting to Wi-Fi...");
     }
@@ -1355,7 +1358,10 @@ static void handle_wifi_result(wifi_result_t result)
         cJSON_Delete(result.data);
         return;
     }
-    if (!strcmp(result.action, "ping")) {
+    if (!strcmp(result.action, "read-more")) {
+        board_screen_message_result(waiting_session, cJSON_GetObjectItemCaseSensitive(result.data, "messages"));
+    }
+    if (!strcmp(result.action, "ping") || !strcmp(result.action, "read-more")) {
         waiting_for = 0;
         waiting_wifi = false;
         waiting_wifi_poll = false;
@@ -1807,6 +1813,13 @@ void app_main(void)
                 board_screen_status("agent-refresh", refresh_agent_list());
             } else if (!strncmp(screen_command.line, "retry-session ", 14)) {
                 retry_session(screen_command.line + 14);
+            } else if (!strncmp(screen_command.line, "read-more ", 10)) {
+                const char *id = screen_command.line + 10;
+                if (!showing_history || strcmp(id, session) || waiting_for || capture_active ||
+                    studio_transcript_pending || pairing_active() || !board_wifi_full_history_available() ||
+                    !request_audio("read-more", NULL, NULL, 0, true, NULL)) {
+                    board_screen_message_result(id, NULL);
+                }
             } else {
                 command(screen_command.line);
             }

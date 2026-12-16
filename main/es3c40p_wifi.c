@@ -177,6 +177,16 @@ size_t board_wifi_known_count(void)
     return known_count;
 }
 
+size_t board_wifi_saved_networks(board_wifi_network_t *networks, size_t capacity)
+{
+    const size_t count = known_count < capacity ? known_count : capacity;
+    for (size_t i = 0; i < count; ++i) {
+        strlcpy(networks[i].ssid, known_networks[i].ssid, sizeof(networks[i].ssid));
+        networks[i].secured = known_networks[i].password[0] != 0;
+    }
+    return count;
+}
+
 static esp_err_t store_binding(wifi_settings_t *next, const cJSON *frame)
 {
     const cJSON *port = cJSON_GetObjectItemCaseSensitive(frame, "port");
@@ -507,6 +517,23 @@ static cJSON *process_job(const wifi_job_t *job, wifi_result_t *result)
         return mutate(job, result);
     }
     char path[110];
+    if (!strcmp(job->action, "read-more")) {
+        if (!board_wifi_full_history_available()) {
+            strlcpy(result->error, "Full history unavailable", sizeof(result->error));
+            return NULL;
+        }
+        // The full history does not include serverTime. It must never replace
+        // the compact snapshot used to authorize session operations.
+        snprintf(path, sizeof(path), "/sessions/%s/history", job->session);
+        cJSON *history_data = call(path, NULL, 0, NULL, false, result);
+        const char *id = field(cJSON_GetObjectItemCaseSensitive(history_data, "session"), "id");
+        if (id && strcmp(id, job->session)) {
+            cJSON_Delete(history_data);
+            strlcpy(result->error, "Invalid workstation reply", sizeof(result->error));
+            return NULL;
+        }
+        return history_data;
+    }
     if (!strcmp(job->action, "choice")) {
         const size_t length = strlen(job->text);
         const bool written = length > 26 && job->text[25] == 't';
@@ -801,6 +828,12 @@ static esp_err_t begin_trial(TickType_t now)
 esp_err_t board_wifi_device_connect(const char *ssid, const char *password)
 {
     if (!device_setup || device_scanning || atomic_load(&portal_trial)) return ESP_ERR_INVALID_STATE;
+    if (!password) {
+        for (size_t i = 0; i < known_count; ++i) {
+            if (!strcmp(known_networks[i].ssid, ssid)) password = known_networks[i].password;
+        }
+        if (!password || !password[0]) return ESP_ERR_INVALID_ARG;
+    }
     const size_t password_bytes = strlen(password);
     if (!ssid[0] || strlen(ssid) >= sizeof(candidate.ssid) || password_bytes >= sizeof(candidate.password) ||
         (password_bytes && password_bytes < 8)) return ESP_ERR_INVALID_ARG;
@@ -887,6 +920,12 @@ const char *board_wifi_setup_poll(char *message, size_t capacity)
 bool board_wifi_configured(void)
 {
     return !board_wifi_unpaired() && (configured || board_relay_configured());
+}
+
+bool board_wifi_full_history_available(void)
+{
+    // The relay protocol accepts only /history?compact=1.
+    return !board_wifi_unpaired() && configured && !board_relay_configured();
 }
 
 bool board_wifi_unpaired(void)
