@@ -1084,7 +1084,7 @@ static void command(const char *line)
             bool started = err == ESP_OK;
             if (started && !diagnostic && !showing_history && !standalone) session[0] = '\0';
             if (started && stream) {
-                started = board_studio_transcribe(stream);
+                started = board_studio_transcribe(stream, standalone);
                 if (started) {
                     studio_transcript_pending = true;
                     studio_voice_only = standalone;
@@ -2017,6 +2017,16 @@ static void handle_recording(recording_result_t result)
     free(result.pcm);
 }
 
+static void speech_timing(cJSON *frame, const studio_result_t *result)
+{
+    static const char *const fields[] = {"decodeMs", "inferenceMs"};
+    cJSON_AddNumberToObject(frame, "queueMs", result->queue_us / 1000.0);
+    for (size_t i = 0; i < sizeof(fields) / sizeof(*fields); ++i) {
+        const cJSON *metric = cJSON_GetObjectItemCaseSensitive(result->data, fields[i]);
+        if (cJSON_IsNumber(metric)) cJSON_AddNumberToObject(frame, fields[i], metric->valuedouble);
+    }
+}
+
 static void speech_metrics(const studio_result_t *result, const char *type)
 {
     cJSON *frame = cJSON_CreateObject();
@@ -2025,6 +2035,8 @@ static void speech_metrics(const studio_result_t *result, const char *type)
     cJSON_AddNumberToObject(frame, "attempts", result->attempts);
     cJSON_AddNumberToObject(frame, "httpStatus", result->http_status);
     cJSON_AddNumberToObject(frame, "frames", result->frames);
+    speech_timing(frame, result);
+    if (!result->data && result->error[0]) cJSON_AddStringToObject(frame, "error", result->error);
     if (result->received_us && result->upload_end_us)
         cJSON_AddNumberToObject(frame, "responseMs", (result->received_us - result->upload_end_us) / 1000.0);
     write_frame(frame);
@@ -2075,7 +2087,6 @@ static void poll_studio(void)
                 strlcpy(draft, text->valuestring, sizeof(draft));
                 status("draft-ready", draft);
             }
-            const cJSON *inference = cJSON_GetObjectItemCaseSensitive(result.data, "inferenceMs");
             const cJSON *server_end = cJSON_GetObjectItemCaseSensitive(result.data, "uploadEndedAt");
             const cJSON *server_sent = cJSON_GetObjectItemCaseSensitive(result.data, "sentAt");
             cJSON *frame = cJSON_CreateObject();
@@ -2089,7 +2100,7 @@ static void poll_studio(void)
             cJSON_AddNumberToObject(frame, "frames", result.frames);
             if (cJSON_IsNumber(server_end)) cJSON_AddNumberToObject(frame, "serverUploadEndedAt", server_end->valuedouble);
             if (cJSON_IsNumber(server_sent)) cJSON_AddNumberToObject(frame, "serverSentAt", server_sent->valuedouble);
-            if (cJSON_IsNumber(inference)) cJSON_AddNumberToObject(frame, "inferenceMs", inference->valuedouble);
+            speech_timing(frame, &result);
             cJSON_Delete(studio_metrics);
             studio_metrics = frame;
             studio_metrics_received = result.received_us;

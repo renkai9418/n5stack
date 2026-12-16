@@ -83,6 +83,9 @@ static atomic_bool relay_message_expansion;
 static atomic_bool workstation_history_browse;
 static choice_guard_t choices;
 static atomic_uint choice_seq;
+static atomic_uint studio_voice_pause;
+static atomic_uint studio_voice_ack;
+static unsigned studio_voice_generation;
 
 static struct {
     char session[33];
@@ -721,6 +724,15 @@ static void network_task(void *arg)
                 atomic_store(&reconnect, true);
             }
         }
+        const unsigned pause = atomic_load(&studio_voice_pause);
+        if (pause) {
+            if (atomic_load(&studio_voice_ack) != pause) {
+                board_relay_disconnect();
+                atomic_store(&studio_voice_ack, pause);
+            }
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
         wifi_job_t *job;
         if (xQueueReceive(jobs, &job, pdMS_TO_TICKS(250)) == pdTRUE) {
             wifi_result_t result = {.seq = job->seq};
@@ -742,6 +754,30 @@ static void network_task(void *arg)
             }
         }
     }
+}
+
+bool board_wifi_pause_relay_for_voice(void)
+{
+    if (++studio_voice_generation == 0) ++studio_voice_generation;
+    const unsigned generation = studio_voice_generation;
+    const TickType_t started = xTaskGetTickCount();
+    atomic_store(&studio_voice_pause, generation);
+    while (board_wifi_online() && xTaskGetTickCount() - started < pdMS_TO_TICKS(13000)) {
+        if (atomic_load(&studio_voice_ack) == generation) return true;
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    board_wifi_resume_relay_after_voice();
+    return false;
+}
+
+bool board_wifi_voice_pause_requested(void)
+{
+    return atomic_load(&studio_voice_pause) != 0;
+}
+
+void board_wifi_resume_relay_after_voice(void)
+{
+    atomic_store(&studio_voice_pause, 0);
 }
 
 static esp_err_t set_network(const char *ssid, const char *password)

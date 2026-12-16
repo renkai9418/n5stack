@@ -28,11 +28,11 @@ static inline const char *choice_string(const cJSON *item, const char *key)
     return s ? s : "";
 }
 
-// Relay 0.1.6 has no machine-readable decision per option. Only support its
-// complete, ordered two/three-button layouts. Never infer permission from a
-// position alone or treat an unknown decision as an ordinary reply.
+// A legacy approval is identified by its complete, ordered labels.
+// Explicit decisions must match those labels and their positions.
 static inline bool choice_approval_layout(const cJSON *options)
 {
+    static const char *const actions[] = {"accept", "decline", "cancel"};
     static const char *const labels[][3] = {
         {"批准一次", "拒绝", "取消请求"},
         {"Approve once", "Decline", "Cancel request"},
@@ -43,8 +43,10 @@ static inline bool choice_approval_layout(const cJSON *options)
     for (int i = 0; i < count; ++i) {
         const cJSON *option = cJSON_GetArrayItem(options, i);
         const cJSON *description = cJSON_GetObjectItemCaseSensitive(option, "description");
-        if (!cJSON_IsObject(option) || cJSON_GetArraySize(option) != (description ? 2 : 1) ||
-            (description && (!cJSON_IsString(description) || description->valuestring[0]))) return false;
+        const cJSON *action = cJSON_GetObjectItemCaseSensitive(option, "action");
+        if (!cJSON_IsObject(option) || cJSON_GetArraySize(option) != 1 + !!description + !!action ||
+            (description && (!cJSON_IsString(description) || description->valuestring[0])) ||
+            (action && strcmp(choice_string(option, "action"), actions[i]))) return false;
         const char *label = choice_string(option, "label");
         if (strcmp(label, labels[0][i]) && strcmp(label, labels[1][i]) && strcmp(label, labels[2][i])) return false;
     }

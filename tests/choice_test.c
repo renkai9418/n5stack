@@ -183,6 +183,16 @@ int main(void)
         cJSON_free(edited);
         cJSON_Delete(c);
     }
+    cJSON *modern = cJSON_Parse(APPROVAL);
+    cJSON *options = cJSON_GetObjectItemCaseSensitive(modern, "options");
+    cJSON *grant = cJSON_AddStringToObject(cJSON_GetArrayItem(options, 0), "action", "accept");
+    cJSON_AddStringToObject(cJSON_GetArrayItem(options, 1), "action", "decline");
+    cJSON_AddStringToObject(cJSON_GetArrayItem(options, 2), "action", "cancel");
+    assert(choice_supported(modern, "waiting-on-workstation", 1700000000000LL));
+    cJSON_SetValuestring(grant, "acceptForSession");
+    assert(!choice_supported(modern, "waiting-on-workstation", 1700000000000LL));
+    cJSON_Delete(modern);
+
     const char *forms[] = {"00000001:a", "00000001:1", "00000001:2", "00000001:0", "00000001:tQA", ID ":tQA"};
     for (int i = 0; i < 6; ++i) {
         wifi_job_t job = start(i >= 3);

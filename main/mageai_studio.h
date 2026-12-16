@@ -11,6 +11,7 @@ typedef struct {
     cJSON *data;
     char slug[33];
     char error[48];
+    int64_t queue_us;
     int64_t connected_us;
     int64_t upload_end_us;
     int64_t received_us;
@@ -23,7 +24,7 @@ typedef struct {
 esp_err_t board_studio_init(void);
 esp_err_t board_studio_configure(const cJSON *frame);
 bool board_studio_voice_configured(void);
-bool board_studio_transcribe(board_voice_stream_t *stream);
+bool board_studio_transcribe(board_voice_stream_t *stream, bool standalone);
 bool board_studio_transcribe_note(board_voice_stream_t *stream, unsigned job_id);
 void board_studio_warm_voice(void);
 bool board_studio_catalog(unsigned before);

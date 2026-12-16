@@ -43,6 +43,7 @@ static uint8_t *ws_message;
 static relay_e2ee_t channel;
 static char recent_cell[160];
 static int64_t cell_expires_us;
+static bool interruptible_read;
 
 static const char *field(const cJSON *object, const char *name)
 {
@@ -232,6 +233,21 @@ static int remaining_ms(int64_t deadline)
     return remaining > 0 ? (int)((remaining + 999) / 1000) : 0;
 }
 
+static int read_relay_bytes(char *out, int capacity, int64_t deadline)
+{
+    int left = remaining_ms(deadline);
+    if (interruptible_read) {
+        while (left > 0) {
+            if (board_wifi_voice_pause_requested()) return -1;
+            const int ready = esp_transport_poll_read(websocket, left < 200 ? left : 200);
+            if (ready < 0) return -1;
+            if (ready > 0) break;
+            left = remaining_ms(deadline);
+        }
+    }
+    return left > 0 ? esp_transport_read(websocket, out, capacity, left) : -1;
+}
+
 static bool read_message(unsigned timeout, size_t *length)
 {
     const int64_t deadline = esp_timer_get_time() + (int64_t)timeout * 1000;
@@ -242,7 +258,7 @@ static bool read_message(unsigned timeout, size_t *length)
         char *out = (char *)ws_message + total;
         int capacity = RELAY_RX_LIMIT - total - 1;
         if (!capacity) return false;
-        int count = esp_transport_read(websocket, out, capacity, left);
+        int count = read_relay_bytes(out, capacity, deadline);
         if (count < 0) return false;
         if (count == 0 && remaining_ms(deadline) == 0) return false;
         ws_transport_opcodes_t opcode = esp_transport_ws_get_read_opcode(websocket);
@@ -253,7 +269,7 @@ static bool read_message(unsigned timeout, size_t *length)
         while (count < payload) {
             left = remaining_ms(deadline);
             if (!left) return false;
-            int next = esp_transport_read(websocket, out + count, payload - count, left);
+            int next = read_relay_bytes(out + count, payload - count, deadline);
             if (next <= 0) return false;
             count += next;
         }
@@ -575,10 +591,22 @@ static cJSON *relay_request(const char *path, const void *body, size_t size, con
 cJSON *board_relay_call(const char *path, const void *body, size_t size, const char *content_type,
     bool mutation, wifi_result_t *result, board_voice_stream_t *stream)
 {
+#if CONFIG_MAGEAI_ES3C40P
+    // Yield the socket to audio without interrupting a mutation.
+    const bool read_only = !mutation && !body && !stream;
+#else
+    const bool read_only = false;
+#endif
+    if (read_only && board_wifi_voice_pause_requested()) {
+        strlcpy(result->error, "Relay paused for voice", sizeof(result->error));
+        return NULL;
+    }
     wifi_ps_type_t power_save;
     const bool restore = esp_wifi_get_ps(&power_save) == ESP_OK && power_save != WIFI_PS_NONE &&
         esp_wifi_set_ps(WIFI_PS_NONE) == ESP_OK;
+    interruptible_read = read_only;
     cJSON *reply = relay_request(path, body, size, content_type, mutation, result, stream);
+    interruptible_read = false;
     if (restore) esp_wifi_set_ps(power_save);
     return reply;
 }

@@ -121,7 +121,8 @@ def main():
         test("agent_voice", section(studio, "typedef enum", "esp_err_t board_studio_init")
              + "static studio_result_t slot;\n#define board_studio_take_result(r) (*(r) = slot, true)\n"
              + section(app, "static int64_t studio_record_released;", "static bool waiting_transcript;")
-             + function(app, "static void speech_metrics(") + function(app, "static void poll_studio(")
+             + function(app, "static void speech_timing(") + function(app, "static void speech_metrics(")
+             + function(app, "static void poll_studio(")
              + "static void reset_link(void) {\n"
              + section(app.split('} else if (strcmp(line, "link-reset") == 0) {')[1],
                        "#if CONFIG_MAGEAI_DISPLAY_BOARD", "    } else {\n        status(\"unknown-command\"")
