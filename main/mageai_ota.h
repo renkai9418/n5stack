@@ -23,5 +23,4 @@ static inline bool mageai_ota_installing(void)
     return state == OTA_DOWNLOADING || state == OTA_REBOOTING;
 }
 void mageai_ota_validate_boot(bool healthy);
-bool board_screen_has_unsaved_text(void);
 void board_screen_ota_changed(void);

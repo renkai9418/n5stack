@@ -1481,24 +1481,52 @@ static void list_studio_apps(lv_obj_t *content, const cJSON *apps)
     }
 }
 
+// A missing key is a first install. A failed read must never become an empty catalog.
+static bool studio_storage_ready;
+
 static void load_studio_installed(void)
 {
+    studio_storage_ready = false;
     nvs_handle_t nvs;
-    if (nvs_open("mageai_ui", NVS_READONLY, &nvs) != ESP_OK) return;
-    size_t length = 0;
-    if (nvs_get_blob(nvs, "studio_apps", NULL, &length) == ESP_OK && length > 0 && length <= 10000) {
-        char *bytes = malloc(length);
-        if (bytes && nvs_get_blob(nvs, "studio_apps", bytes, &length) == ESP_OK) {
-            cJSON *apps = cJSON_ParseWithLength(bytes, length);
-            if (cJSON_IsArray(apps)) {
-                cJSON_Delete(studio_installed);
-                studio_installed = apps;
+    esp_err_t err = nvs_open("mageai_ui", NVS_READONLY, &nvs);
+    cJSON *apps = NULL;
+    if (err == ESP_OK) {
+        size_t length = 0;
+        err = nvs_get_blob(nvs, "studio_apps", NULL, &length);
+        if (err == ESP_OK && length > 0 && length <= 10000) {
+            char *bytes = malloc(length + 1);
+            if (bytes && nvs_get_blob(nvs, "studio_apps", bytes, &length) == ESP_OK) {
+                apps = board_app_json_parse(bytes, length, true);
             }
-            else cJSON_Delete(apps);
+            free(bytes);
         }
-        free(bytes);
+        nvs_close(nvs);
     }
-    nvs_close(nvs);
+    if (err == ESP_ERR_NVS_NOT_FOUND) apps = cJSON_CreateArray();
+    bool valid = cJSON_IsArray(apps) && cJSON_GetArraySize(apps) <= STUDIO_APP_LIMIT;
+    const cJSON *item;
+    cJSON_ArrayForEach(item, apps) {
+        if (!valid || !board_app_package_valid(item)) {
+            valid = false;
+            break;
+        }
+        for (const cJSON *other = item->next; other; other = other->next) {
+            if (!strcmp(field(item, "slug"), field(other, "slug"))) valid = false;
+        }
+    }
+    if (!valid) {
+        cJSON_Delete(apps);
+        return;
+    }
+    cJSON_Delete(studio_installed);
+    studio_installed = apps;
+    studio_storage_ready = true;
+}
+
+static int app_version(const cJSON *app)
+{
+    const cJSON *version = cJSON_GetObjectItemCaseSensitive(app, "version");
+    return cJSON_IsNumber(version) ? version->valueint : 0;
 }
 
 static void reader_key(const char *slug, char key[16])
@@ -1512,9 +1540,12 @@ static void reader_key(const char *slug, char key[16])
 
 static esp_err_t save_studio_app(const cJSON *app, bool install)
 {
+    if (!studio_storage_ready) return ESP_ERR_INVALID_STATE;
     if (!board_app_package_valid(app)) return ESP_ERR_INVALID_ARG;
     const char *slug = field(app, "slug");
-    const bool remove_bookmark = !strcmp(field(installed_package(slug), "kind"), "reader") &&
+    const cJSON *saved = installed_package(slug);
+    if ((!install && !saved) || (install && app_version(app) < app_version(saved))) return ESP_ERR_INVALID_ARG;
+    const bool remove_bookmark = !strcmp(field(saved, "kind"), "reader") &&
         (!install || strcmp(field(app, "kind"), "reader"));
     cJSON *next = cJSON_CreateArray();
     if (!next) return ESP_ERR_NO_MEM;
@@ -1548,12 +1579,19 @@ static esp_err_t save_studio_app(const cJSON *app, bool install)
         nvs_open("mageai_ui", NVS_READWRITE, &nvs);
     if (err == ESP_OK) {
         err = nvs_set_blob(nvs, "studio_apps", bytes, length);
+        if (err == ESP_OK) err = nvs_commit(nvs);
+        // NVS may already have written the blob even if commit reports an error.
+        // Reload before any further change. Never erase a bookmark before commit.
+        if (err != ESP_OK) studio_storage_ready = false;
         if (err == ESP_OK && remove_bookmark) {
             char key[16];
             reader_key(slug, key);
-            nvs_erase_key(nvs, key);
+            esp_err_t cleanup = nvs_erase_key(nvs, key);
+            if (cleanup == ESP_OK) cleanup = nvs_commit(nvs);
+            if (cleanup != ESP_OK && cleanup != ESP_ERR_NVS_NOT_FOUND) {
+                ESP_LOGW(TAG, "Bookmark cleanup: %s", esp_err_to_name(cleanup));
+            }
         }
-        if (err == ESP_OK) err = nvs_commit(nvs);
         nvs_close(nvs);
     }
     free(bytes);
@@ -1569,11 +1607,21 @@ static esp_err_t save_studio_app(const cJSON *app, bool install)
     return ESP_OK;
 }
 
+static void studio_save_failed(esp_err_t err)
+{
+    if (!studio_storage_ready) show_shell(SHELL_STORE);
+    show_toast(err == ESP_ERR_NVS_NOT_ENOUGH_SPACE ? "应用存储空间不足" : "保存失败", NULL, WARN_SOFT);
+}
+
 static void change_studio_install(lv_event_t *event)
 {
     const bool install = lv_event_get_user_data(event) != NULL;
-    if (save_studio_app(studio_app, install) != ESP_OK) {
-        show_toast("保存失败", NULL, WARN_SOFT);
+    if (shell_page != SHELL_STUDIO_APP || !studio_app || strcmp(studio_slug, field(studio_app, "slug"))) return;
+    const cJSON *saved = installed_package(studio_slug);
+    if (install && (installed_tab || app_version(studio_app) <= app_version(saved))) return;
+    const esp_err_t err = save_studio_app(install ? studio_app : saved, install);
+    if (err != ESP_OK) {
+        studio_save_failed(err);
         return;
     }
     show_shell(install ? SHELL_STUDIO_APP : SHELL_STORE);
@@ -1599,7 +1647,8 @@ unsigned board_screen_app_import_session(void)
 void board_screen_app_import_link(unsigned session, const char *url)
 {
     if (!lvgl_port_lock(0)) return;
-    if (board_screen_app_import_session() == session && !app_import_package) {
+    if (session && shell_page == SHELL_APP_IMPORT && board_screen_app_import_session() == session &&
+        !app_import_package && esp_timer_get_time() < app_import_deadline) {
         app_import_link_ready = true;
         strlcpy(app_import_url, url ? url : "", sizeof(app_import_url));
         show_shell(SHELL_APP_IMPORT);
@@ -1610,7 +1659,8 @@ void board_screen_app_import_link(unsigned session, const char *url)
 bool board_screen_app_import_preview(unsigned session, cJSON *app)
 {
     if (!lvgl_port_lock(0)) return false;
-    const bool accepted = board_screen_app_import_session() == session && !app_import_package &&
+    const bool accepted = app && session && shell_page == SHELL_APP_IMPORT &&
+        board_screen_app_import_session() == session && !app_import_package &&
         esp_timer_get_time() < app_import_deadline;
     if (accepted) {
         app_import_package = app;
@@ -1624,32 +1674,46 @@ bool board_screen_app_import_preview(unsigned session, cJSON *app)
 
 static void confirm_app_import(lv_event_t *event)
 {
-    (void)event;
-    if (!app_import_package) return;
-    const bool updating = installed_package(field(app_import_package, "slug")) != NULL;
+    const unsigned session = (unsigned)(uintptr_t)lv_event_get_user_data(event);
+    if (!session || session != board_screen_app_import_session() ||
+        shell_page != SHELL_APP_IMPORT || !app_import_package) return;
+    if (esp_timer_get_time() >= app_import_deadline) {
+        show_shell(SHELL_STORE);
+        show_toast("导入已超时", NULL, WARN_SOFT);
+        return;
+    }
+    const int previous = app_version(installed_package(field(app_import_package, "slug")));
+    const int next = app_version(app_import_package);
     const esp_err_t err = save_studio_app(app_import_package, true);
     if (err != ESP_OK) {
-        show_toast(err == ESP_ERR_NVS_NOT_ENOUGH_SPACE ? "应用存储空间不足" : "保存失败", NULL, WARN_SOFT);
+        studio_save_failed(err);
         return;
     }
     installed_tab = true;
     show_shell(SHELL_STORE);
-    show_toast(updating ? "已更新" : "应用已安装", NULL, GOOD_SOFT);
+    show_toast(previous && previous < next ? "已更新" : "应用已安装", NULL, GOOD_SOFT);
 }
 
 static void render_app_import(lv_obj_t *content)
 {
     if (app_import_package) {
         const cJSON *previous = installed_package(field(app_import_package, "slug"));
-        const cJSON *current = cJSON_GetObjectItemCaseSensitive(previous, "version");
+        const int current = app_version(previous);
         char version[32];
-        const int next = cJSON_GetObjectItemCaseSensitive(app_import_package, "version")->valueint;
-        if (cJSON_IsNumber(current)) snprintf(version, sizeof(version), "%d → %d", current->valueint, next);
+        const int next = app_version(app_import_package);
+        if (current) snprintf(version, sizeof(version), "%d → %d", current, next);
         else snprintf(version, sizeof(version), "%d", next);
         label_width(label(content, studio_text(app_import_package, "title"), &font_title, INK), LV_LABEL_LONG_WRAP);
         detail(content, tr("版本"), version);
-        lv_obj_t *action = shell_button(content, tr(previous ? "更新" : "安装"), ACCENT);
-        lv_obj_add_event_cb(action, confirm_app_import, LV_EVENT_CLICKED, NULL);
+        detail(content, "ID", field(app_import_package, "slug"));
+        if (next < current) {
+            label_width(label(content, tr("已安装更高版本"), &font_body, WARN), LV_LABEL_LONG_WRAP);
+            return;
+        }
+        const char *action_text = !previous ? "安装" : next == current ? "重新安装" : "更新";
+        lv_obj_t *action = shell_button(content, tr(action_text), ACCENT);
+        lv_obj_add_event_cb(action, confirm_app_import, LV_EVENT_CLICKED,
+            (void *)(uintptr_t)board_screen_app_import_session());
         return;
     }
     if (!app_import_url[0]) {
@@ -2196,7 +2260,8 @@ void board_screen_studio_result(const studio_result_t *result)
         if (shell_page == SHELL_STORE && !installed_tab) show_shell(SHELL_STORE);
     } else if (result->kind == STUDIO_APP && !strcmp(result->slug, studio_slug) && !installed_tab) {
         cJSON_Delete(studio_app);
-        studio_app = board_app_package_valid(result->data) ? cJSON_Duplicate(result->data, true) : NULL;
+        studio_app = board_app_package_valid(result->data) && !strcmp(field(result->data, "slug"), studio_slug) ?
+            cJSON_Duplicate(result->data, true) : NULL;
         studio_app_state = studio_app ? FETCH_READY : FETCH_ERROR;
         if (shell_page == SHELL_STUDIO_APP) show_shell(SHELL_STUDIO_APP);
     }
@@ -2643,6 +2708,12 @@ static void show_shell(shell_page_t page)
 #endif
             break;
         case SHELL_STORE: {
+            if (!studio_storage_ready) load_studio_installed();
+            if (!studio_storage_ready) {
+                label_width(label(content, tr("无法读取已安装的应用"), &font_body, WARN), LV_LABEL_LONG_WRAP);
+                nav_action(shell_button(content, tr("重试"), PANEL), SHELL_STORE);
+                break;
+            }
             action = menu_item(content, tr("导入应用"), LV_SYMBOL_RIGHT, DIM);
             lv_obj_add_event_cb(action, open_app_import, LV_EVENT_CLICKED, NULL);
             lv_obj_t *tabs = row(content);
@@ -2769,9 +2840,8 @@ static void show_shell(shell_page_t page)
             }
             detail(content, studio_text(studio_app, "title"), studio_text(studio_app, "description"));
             const cJSON *saved = installed_package(studio_slug);
-            const int version = cJSON_GetObjectItemCaseSensitive(studio_app, "version")->valueint;
-            const cJSON *local = cJSON_GetObjectItemCaseSensitive(saved, "version");
-            const int installed_version = cJSON_IsNumber(local) ? local->valueint : 0;
+            const int version = app_version(studio_app);
+            const int installed_version = app_version(saved);
             char number[16];
             snprintf(number, sizeof(number), "%d", version);
             detail(content, tr("版本"), number);
@@ -2782,6 +2852,7 @@ static void show_shell(shell_page_t page)
                 snprintf(number, sizeof(number), "%d", installed_version);
                 detail(content, tr("已安装"), number);
                 if (installed_version == version) label(content, tr("已是最新版本"), &font_small, GOOD);
+                if (installed_version > version) label(content, tr("已安装更高版本"), &font_small, DIM);
             }
             if (!saved || (!installed_tab && installed_version < version)) {
                 action = shell_button(content, tr(saved ? "更新" : "安装"), ACCENT);
@@ -2840,7 +2911,6 @@ void board_screen_settings(bool open)
     lvgl_port_unlock();
 }
 
-#if CONFIG_MAGEAI_OTA_UPDATES
 bool board_screen_has_unsaved_text(void)
 {
     if (!state_label || !lvgl_port_lock(0)) return true;
@@ -2849,6 +2919,7 @@ bool board_screen_has_unsaved_text(void)
     return unsaved;
 }
 
+#if CONFIG_MAGEAI_OTA_UPDATES
 void board_screen_ota_changed(void)
 {
     if (!state_label || !lvgl_port_lock(0)) return;
@@ -4442,6 +4513,13 @@ static const char *voice_error_message(const char *detail)
 void board_screen_status(const char *status, const char *detail)
 {
     if (!state_label || !lvgl_port_lock(0)) return;
+    if (detail && !strcmp(detail, "unsaved-text") &&
+        (!strcmp(status, "busy") || !strcmp(status, "pair-busy") || !strcmp(status, "wifi-error") ||
+         !strcmp(status, "studio-config-error") || !strcmp(status, "relay-config-error"))) {
+        show_toast("请先处理草稿和速记。", NULL, WARN_SOFT);
+        lvgl_port_unlock();
+        return;
+    }
     if ((!strcmp(status, "wifi-setup-closed") || !strcmp(status, "wifi-error")) && wifi_setup_panel) {
         lv_obj_delete(wifi_setup_panel);
         wifi_setup_panel = NULL;

@@ -67,6 +67,34 @@ def main():
             for params in runs:
                 subprocess.run([out / name, *params], check=True)
 
+        imports = (MAIN / "mageai_app_import.c").read_text()
+        test("import_network", section(imports, "#define APP_IMPORT_PORT", "extern const char import_page")
+             + section(imports, "static httpd_handle_t server;", "static esp_err_t page(")
+             + function(imports, "static esp_err_t upload(") + function(imports, "static void clear_usb(")
+             + function(imports, "void board_app_import_poll(")
+             + function(imports, "const char *board_app_import_serial("), [MAIN / "app_package.c"])
+        test("restart_guard", function(screen, "bool board_screen_has_unsaved_text(void)")
+             + function(app, "static void end_pairing(") + function(app, "static bool pairing_active(void)\n{")
+             + section(app, "static bool wifi_setup_busy(", "#define SCREEN_CHUNK_BYTES")
+             + 'static void command(const char *line) {\n    if (false) {\n'
+             + section(app, '    } else if (!strcmp(line, "ota-check")', '\n#endif')
+             + section(app, '    } else if (!strcmp(line, "wifi-device-scan"))', '    } else if (!strcmp(line, "wifi-device-submit"))')
+             + section(app, '    } else if (strcmp(line, "wifi-setup")', '    } else if (strcmp(line, "screen-settings")')
+             + "    }\n}\nstatic void configure(const char *name) {\n"
+             + "    cJSON *frame = cJSON_CreateString(name);\n    const cJSON *type = frame;\n"
+             + section(app, '    if (cJSON_IsString(type) && !strcmp(type->valuestring, "studio-config"))',
+                       '    if (cJSON_IsString(type) && !strcmp(type->valuestring, "relay-clock"))')
+             + section(app, '    if (cJSON_IsString(type) && strcmp(type->valuestring, "wifi-config")',
+                       '    if (waiting_wifi) {')
+             + "}\n")
+        for sd in (0, 1):
+            test("app_install", function(screen, "static const char *field(const cJSON *record, const char *name)\n{")
+                 + function(screen, "static const cJSON *installed_package(")
+                 + section(screen, "static bool studio_storage_ready;", "static void open_app_import(")
+                 + section(screen, "void board_screen_app_import_link(", "static void render_app_import(")
+                 + function(screen, "void board_screen_studio_result("),
+                 [f"-DCONFIG_MAGEAI_ES3C40P={sd}", MAIN / "app_package.c", MAIN / "es3c40p_strings.c"],
+                 [(str(lang),) for lang in range(3)])
         test("session", section((MAIN / "es3c40p_wifi.h").read_text(), "#define BOARD_ANSWER_MAX_BYTES",
                                 "esp_err_t board_wifi_init(")
              + section(wifi, "#define DRAFT_LIMIT", "static bool configured;")
@@ -115,6 +143,12 @@ def main():
                         + function(screen, "static lv_obj_t *control(")
                         + function(screen, "static lv_obj_t *shell_button(")
                         + function(screen, "static const char *field(const cJSON *record, const char *name)\n{")
+                        + function(screen, "static lv_obj_t *detail(")
+                        + function(screen, "static const cJSON *installed_package(")
+                        + function(screen, "static const char *studio_text(const cJSON *app, const char *name)\n{")
+                        + function(screen, "static int app_version(")
+                        + function(screen, "static void render_app_import(")
+                        + function(screen, "bool board_screen_has_unsaved_text(")
                         + function(screen, "static lv_obj_t *home_label(")
                         + section(screen, "static bool is_approval_choice(", "static void add_agent_quota(")
                         + section(screen, "static cJSON *listed_session(", "static void finish_view(")

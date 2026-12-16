@@ -9,6 +9,8 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import board_console
 import provision_relay
+import provision_studio
+import provision_wifi
 import usb_bridge
 
 
@@ -170,6 +172,25 @@ class ConsoleTest(unittest.TestCase):
                     patch.object(board_console.serial, "Serial", return_value=port):
                 self.assertIs(board_console.open_console(device, timeout=0.15), port)
                 self.assertEqual(observed, [(device, level, level)])
+
+    def test_provisioning_preserves_unsaved_text(self):
+        detail = "unsaved-text"
+        with patch.object(provision_wifi, "open_console") as console, patch.object(Path, "read_text", return_value="test"):
+            port = console.return_value.__enter__.return_value
+            port.readline.side_effect = [b'@mageai {"wifiConfigured":true}\n',
+                                         b'@mageai {"status":"wifi-error","detail":"unsaved-text"}\n']
+            config = {"lan": {"certFile": "test", "address": "192.0.2.1", "port": 1}, "token": "test"}
+            with self.assertRaisesRegex(RuntimeError, "草稿"):
+                provision_wifi.provision("fake", config, "test", "test")
+            self.assertEqual(port.write.call_count, 2)
+        with patch.object(provision_studio, "read_frame", return_value={"status": "studio-config-error", "detail": detail}):
+            with self.assertRaisesRegex(RuntimeError, "draft"):
+                provision_studio.configure(Mock(), "test")
+        with patch.object(provision_relay, "open_console"), patch.object(sys, "argv", ["relay", "fake", "--clear"]), \
+                patch.object(provision_relay, "read_frame", side_effect=[{"relayConfigured": True},
+                                                                        {"status": "busy", "detail": detail}]):
+            with self.assertRaisesRegex(RuntimeError, "draft"):
+                provision_relay.main()
 
     def test_voice_token_in_frame(self):
         profile = dict.fromkeys(("directorUrl", "relayHostId", "desktopPublicKeyB64",

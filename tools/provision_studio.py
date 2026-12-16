@@ -19,6 +19,8 @@ def configure(port, token):
         if frame.get("status") == "studio-configured":
             return
         if frame.get("status") == "studio-config-error":
+            if frame.get("detail") == "unsaved-text":
+                raise RuntimeError("Review drafts and voice notes on the board before configuring Studio.")
             raise RuntimeError("The board could not store the Studio token.")
     raise TimeoutError("The board did not acknowledge the Studio token.")
 

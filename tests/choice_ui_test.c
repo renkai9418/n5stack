@@ -49,6 +49,18 @@ static bool post(const char *cmd)
     strcpy(posted, cmd);
     return true;
 }
+#include "note_drafts.h"
+static note_book_t notes;
+static cJSON *studio_installed, *app_import_package;
+static char app_import_url[48];
+static bool app_import_link_ready;
+static unsigned confirmed_session;
+#define draw_qr(...) ((void)0)
+#define board_screen_app_import_session() 42u
+static void confirm_app_import(lv_event_t *event)
+{
+    confirmed_session = (unsigned)(uintptr_t)lv_event_get_user_data(event);
+}
 #include "choice_ui.inc"
 
 static choice_guard_t guard;
@@ -133,6 +145,33 @@ static void test_stop_and_revoke(void)
     lv_obj_delete(state_label);
 }
 
+static void test_app_preview(void)
+{
+    lv_obj_t *content = column(lv_screen_active(), 4);
+    app_import_package = cJSON_Parse("{\"slug\":\"local-app\",\"title\":\"Test\",\"version\":2}");
+    studio_installed = cJSON_CreateArray();
+    const char *actions[] = {"安装", "更新", "重新安装", "已安装更高版本"};
+    for (int version = 0; version <= 3; ++version) {
+        if (version == 1) cJSON_AddItemToArray(studio_installed, cJSON_Duplicate(app_import_package, true));
+        if (version) cJSON_SetNumberValue(cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(studio_installed, 0),
+                                                                            "version"), version);
+        lv_obj_clean(content);
+        render_app_import(content);
+        lv_obj_update_layout(lv_screen_active());
+        assert(lv_obj_get_child_count(content) == 4);
+        assert(!strcmp(lv_label_get_text(lv_obj_get_child(lv_obj_get_child(content, 2), 1)), "local-app"));
+        lv_obj_t *action = lv_obj_get_child(content, 3);
+        lv_obj_t *caption = version == 3 ? action : lv_obj_get_child(action, 0);
+        assert(!strcmp(lv_label_get_text(caption), tr(actions[version])));
+        confirmed_session = 0;
+        click(action);
+        assert(confirmed_session == (version == 3 ? 0 : 42));
+    }
+    lv_obj_delete(content);
+    cJSON_Delete(studio_installed);
+    cJSON_Delete(app_import_package);
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
@@ -146,6 +185,7 @@ int main(int argc, char **argv)
     choice_expand = lv_label_create(chat_state);
     setup();
     test_stop_and_revoke();
+    test_app_preview();
     show("Allow forever", "approval");
     assert(!choice_entry && lv_obj_get_child_count(choice_panel) == 1);
     assert(!strcmp(lv_label_get_text(lv_obj_get_child(choice_panel, 0)), tr("请在工作站处理此请求。")));
@@ -206,7 +246,9 @@ int main(int argc, char **argv)
     assert(posts == 1 && !strcmp(posted, "record-start-answer"));
     lv_obj_send_event(choice_voice_button, LV_EVENT_RELEASED, NULL);
     assert(posts == 2 && !strcmp(posted, "record-stop"));
+    assert(!board_screen_has_unsaved_text());
     lv_textarea_set_text(choice_entry, "QA");
+    assert(board_screen_has_unsaved_text());
     assert(!choice_pending && posts == 2);
     send_choice_answer(NULL);
     send_choice_answer(NULL);
@@ -214,5 +256,5 @@ int main(int argc, char **argv)
     finish();
     choice_forget(&guard);
     lv_deinit();
-    printf("PASS LVGL %dx%d language %s, approval, answers, stop and revocation\n", SCREEN_W, SCREEN_H, argv[1]);
+    printf("PASS LVGL %dx%d language %s, app preview, draft, approval, answers, stop and revocation\n", SCREEN_W, SCREEN_H, argv[1]);
 }

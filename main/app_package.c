@@ -18,7 +18,15 @@ bool board_app_package_valid(const cJSON *app)
     const char *title = string_field(app, "title");
     const cJSON *version = cJSON_GetObjectItemCaseSensitive(app, "version");
     if (!cJSON_IsObject(app) || !slug[0] || strlen(slug) > 32 || !title[0] || strlen(title) > 72 ||
-        !cJSON_IsNumber(version) || version->valueint < 1) return false;
+        strspn(slug, "abcdefghijklmnopqrstuvwxyz0123456789-") != strlen(slug) ||
+        !cJSON_IsNumber(version) || version->valueint < 1 || version->valuedouble != version->valueint) return false;
+    // cJSON lookups take the first matching key. Reject ambiguous identities and previews.
+    const cJSON *item;
+    cJSON_ArrayForEach(item, app) {
+        if ((!strcmp(item->string, "slug") || !strcmp(item->string, "version") ||
+             !strcmp(item->string, "kind") || !strcmp(item->string, "title")) &&
+            item != cJSON_GetObjectItemCaseSensitive(app, item->string)) return false;
+    }
     const char *kind = string_field(app, "kind");
     if (!strcmp(kind, "page")) {
         const char *content = string_field(app, "content");
@@ -44,19 +52,26 @@ bool board_app_package_valid(const cJSON *app)
     return !strcmp(kind, "timer") && cJSON_IsNumber(seconds) && seconds->valueint >= 5 && seconds->valueint <= 7200;
 }
 
-static bool package_depth_valid(const char *body, size_t size)
+cJSON *board_app_json_parse(char *body, size_t size, bool stored_list)
 {
     // Bound recursion before cJSON parses an untrusted package on the device stack.
+    if (memchr(body, '\0', size)) return NULL;
+    const int max_depth = stored_list ? 9 : 8;
     int depth = 0;
     bool quoted = false;
     for (size_t i = 0; i < size; ++i) {
         const char ch = body[i];
         if (ch == '"') quoted = !quoted;
-        else if (quoted && ch == '\\') ++i;
-        else if (!quoted && (ch == '{' || ch == '[') && ++depth > 8) return false;
-        else if (!quoted && (ch == '}' || ch == ']') && --depth < 0) return false;
+        else if (quoted && ch == '\\') {
+            // A decoded NUL could alias a different app's slug after parsing.
+            if (size - i >= 6 && !memcmp(body + i, "\\u0000", 6)) return NULL;
+            ++i;
+        } else if (!quoted && (ch == '{' || ch == '[') && ++depth > max_depth) return NULL;
+        else if (!quoted && (ch == '}' || ch == ']') && --depth < 0) return NULL;
     }
-    return depth == 0 && !quoted;
+    if (depth || quoted) return NULL;
+    body[size] = '\0';
+    return cJSON_ParseWithLengthOpts(body, size + 1, NULL, true);
 }
 
 static const char *validate_import(const cJSON *app)
@@ -88,9 +103,7 @@ const char *board_app_package_parse(char *body, size_t size, cJSON **out)
         body += 3;
         size -= 3;
     }
-    if (memchr(body, '\0', size) || !package_depth_valid(body, size)) return "json";
-    body[size] = '\0';
-    cJSON *app = cJSON_ParseWithLengthOpts(body, size + 1, NULL, true);
+    cJSON *app = board_app_json_parse(body, size, false);
     const char *error = validate_import(app);
     if (error) cJSON_Delete(app);
     else *out = app;

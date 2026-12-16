@@ -49,6 +49,7 @@ typedef void (*board_record_fn)(int16_t *pcm, size_t bytes, esp_err_t error, boo
 typedef bool (*board_voice_segment_fn)(board_voice_stream_t *stream);
 
 esp_err_t board_screen_start(i2c_master_bus_handle_t i2c, board_command_fn command);
+bool board_screen_has_unsaved_text(void);
 void board_screen_status(const char *status, const char *detail);
 int64_t board_screen_voice_presented(void);
 void board_screen_wifi_setup(const char *ssid, const char *password);

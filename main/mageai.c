@@ -141,6 +141,7 @@ static unsigned pairing_attempts;
 static bool online_pairing;
 
 static void clear_workstation(void);
+static bool pairing_active(void);
 static void send_unconfirmed(uint32_t seq, const char *request_id);
 static void monitor_session(const char *origin);
 static void resolve_delivery(send_outcome_t outcome);
@@ -292,6 +293,10 @@ static bool request_audio(const char *action, const char *text, uint8_t *pcm, si
     bool quiet, struct board_voice_stream *stream)
 {
 #if CONFIG_MAGEAI_DISPLAY_BOARD
+    if (pairing_active() && (!strcmp(action, "send") || !strcmp(action, "choice") || !strcmp(action, "cancel"))) {
+        if (!quiet) status("pair-busy", NULL);
+        return false;
+    }
     if (board_wifi_setup_active()) {
         if (!quiet) status("busy", "请先退出配网。");
         return false;
@@ -511,14 +516,53 @@ static void retry_session(const char *id)
     }
 }
 
+static bool wifi_setup_busy(void)
+{
+    return capture_active || note_active || studio_transcript_pending || pairing_active();
+}
+
+// Check before issuing a pairing code and again before writing a returned profile.
+// Pairing may overlap a background read, never a queued decision or a pending send.
+static bool restart_blocked(const char *failure)
+{
+    if (capture_active || note_active || studio_transcript_pending || deferred_wifi_command ||
+        deferred_wifi_choice[0] || (waiting_for && (!waiting_wifi_poll || waiting_mutation || waiting_transcript))) {
+        status(failure, NULL);
+        return true;
+    }
+    if (draft[0] || receipt_seq || (screen_ready && board_screen_has_unsaved_text())) {
+        status(failure, "unsaved-text");
+        return true;
+    }
+    return false;
+}
+
+static void apply_configuration(cJSON *frame, esp_err_t (*store)(const cJSON *),
+    const char *success, const char *failure)
+{
+    if (restart_blocked(failure)) {
+        cJSON_Delete(frame);
+        return;
+    }
+    // Changing the active transport also requires any background read to finish.
+    const bool busy = pairing_active() || (waiting_for && store != board_studio_configure);
+    const esp_err_t err = busy ? ESP_ERR_INVALID_STATE : store(frame);
+    cJSON_Delete(frame);
+    status(err == ESP_OK ? success : failure, esp_err_to_name(err));
+    if (err == ESP_OK) {
+        vTaskDelay(pdMS_TO_TICKS(150));
+        esp_restart();
+    }
+}
+
 static void begin_online_pairing(void)
 {
     if (!board_wifi_online() || board_wifi_setup_active()) {
         status("pair-needs-wifi", NULL);
         return;
     }
-    if (pairing_active() || note_active || capture_active || studio_transcript_pending ||
-        (waiting_for && !waiting_wifi_poll) || !mageai_pairing_start()) {
+    if (restart_blocked("pair-busy")) return;
+    if (pairing_active() || !mageai_pairing_start()) {
         status("pair-busy", NULL);
         return;
     }
@@ -536,6 +580,10 @@ static void poll_online_pairing(void)
         } else {
             end_pairing();
             if (result.event == MAGEAI_PAIRING_PROFILE) {
+                if (restart_blocked("pair-busy")) {
+                    cJSON_Delete(result.profile);
+                    return;
+                }
                 const esp_err_t err = board_relay_store(result.profile);
                 status(err == ESP_OK ? "pair-complete" : "pair-write-failed", NULL);
                 if (err == ESP_OK) {
@@ -556,7 +604,8 @@ static void begin_pairing(void)
         status("pair-needs-wifi", NULL);
         return;
     }
-    if (online_pairing || note_active || capture_active || board_wifi_setup_active() || (waiting_for && !waiting_wifi_poll)) {
+    if (restart_blocked("pair-busy")) return;
+    if (online_pairing || board_wifi_setup_active()) {
         status("pair-busy", NULL);
         return;
     }
@@ -591,6 +640,10 @@ static void commit_pairing(const cJSON *frame)
     if (!cJSON_IsString(code) || strcmp(code->valuestring, pairing_code)) {
         if (++pairing_attempts >= 3) end_pairing();
         status(pairing_id[0] ? "pair-code-mismatch" : "pair-expired", NULL);
+        return;
+    }
+    if (restart_blocked("pair-busy")) {
+        end_pairing();
         return;
     }
     esp_err_t err = board_wifi_bind(frame);
@@ -851,24 +904,22 @@ static void command(const char *line)
 #if CONFIG_MAGEAI_OTA_UPDATES
     } else if (!strcmp(line, "ota-check") || !strcmp(line, "ota-install")) {
         const bool install = !strcmp(line, "ota-install");
-        if (capture_active || studio_transcript_pending || note_active || board_wifi_setup_active() ||
-            pairing_active() || (waiting_for && (waiting_mutation || waiting_transcript)) ||
+        if (wifi_setup_busy() || (install && !screen_ready) || board_wifi_setup_active() ||
+            (waiting_for && (waiting_mutation || waiting_transcript)) ||
             deferred_wifi_command || deferred_wifi_choice[0]) {
             status("busy", NULL);
-        } else if (install && (draft[0] || board_screen_has_unsaved_text())) {
-            status("busy", "请先处理草稿和速记。");
-        } else {
+        } else if (!install || !restart_blocked("busy")) {
             mageai_ota_request(install);
         }
 #endif
     } else if (!strcmp(line, "wifi-device-scan")) {
-        if (waiting_for && waiting_wifi_poll && !capture_active && !studio_transcript_pending) {
+        if (waiting_for && waiting_wifi_poll && !wifi_setup_busy()) {
             if (!deferred_wifi_command && !deferred_wifi_choice[0]) {
                 deferred_wifi_command = "wifi-device-scan";
                 return;
             }
             status("wifi-device-scan-failed", NULL);
-        } else if (waiting_for || capture_active || pairing_active() || studio_transcript_pending) {
+        } else if (waiting_for || wifi_setup_busy()) {
             status("wifi-device-scan-failed", NULL);
         } else {
             const esp_err_t err = board_wifi_device_scan();
@@ -894,12 +945,12 @@ static void command(const char *line)
         board_wifi_setup_stop();
         status("wifi-device-closed", NULL);
     } else if (strcmp(line, "wifi-setup") == 0) {
-        if (waiting_for && waiting_wifi_poll && !capture_active && !studio_transcript_pending) {
+        if (waiting_for && waiting_wifi_poll && !wifi_setup_busy()) {
             if (!deferred_wifi_command && !deferred_wifi_choice[0]) {
                 deferred_wifi_command = "wifi-setup";
                 status("wifi-setup-pending", NULL);
             }
-        } else if (waiting_for || capture_active || studio_transcript_pending) {
+        } else if (waiting_for || wifi_setup_busy()) {
             status("busy", "请等当前操作结束。");
         } else if (board_wifi_setup_active()) {
             esp_err_t err = board_wifi_setup_stop();
@@ -917,7 +968,8 @@ static void command(const char *line)
             }
         }
     } else if (strcmp(line, "relay-clear") == 0) {
-        if (waiting_for || capture_active || note_active) {
+        if (restart_blocked("busy")) return;
+        if (waiting_for || pairing_active()) {
             status("busy", NULL);
             return;
         }
@@ -928,7 +980,8 @@ static void command(const char *line)
             esp_restart();
         }
     } else if (strcmp(line, "wifi-reset") == 0) {
-        if (waiting_for || capture_active || note_active) {
+        if (restart_blocked("busy")) return;
+        if (waiting_for || pairing_active()) {
             status("busy", NULL);
             return;
         }
@@ -1010,7 +1063,7 @@ static void command(const char *line)
             status("studio-voice-unavailable", board_wifi_online() ? "device-unauthorized" : "wifi-offline");
             return;
         }
-        if (capture_active || note_active || (standalone && !board_screen_note_can_start()) ||
+        if (capture_active || note_active || pairing_active() || (standalone && !board_screen_note_can_start()) ||
             (!diagnostic && (studio_transcript_pending ||
             (waiting_for && !waiting_wifi_poll && !standalone) ||
             deferred_wifi_command || deferred_wifi_choice[0] ||
@@ -1196,24 +1249,11 @@ static void process_line(const char *line)
     const cJSON *detail = cJSON_GetObjectItemCaseSensitive(frame, "detail");
 #if CONFIG_MAGEAI_DISPLAY_BOARD
     if (cJSON_IsString(type) && !strcmp(type->valuestring, "studio-config")) {
-        esp_err_t err = note_active || capture_active || studio_transcript_pending ?
-            ESP_ERR_INVALID_STATE : board_studio_configure(frame);
-        cJSON_Delete(frame);
-        status(err == ESP_OK ? "studio-configured" : "studio-config-error", esp_err_to_name(err));
-        if (err == ESP_OK) {
-            vTaskDelay(pdMS_TO_TICKS(150));
-            esp_restart();
-        }
+        apply_configuration(frame, board_studio_configure, "studio-configured", "studio-config-error");
         return;
     }
     if (cJSON_IsString(type) && !strcmp(type->valuestring, "relay-config")) {
-        esp_err_t err = waiting_for || capture_active || note_active ? ESP_ERR_INVALID_STATE : board_relay_store(frame);
-        cJSON_Delete(frame);
-        status(err == ESP_OK ? "relay-configured" : "relay-config-error", esp_err_to_name(err));
-        if (err == ESP_OK) {
-            vTaskDelay(pdMS_TO_TICKS(150));
-            esp_restart();
-        }
+        apply_configuration(frame, board_relay_store, "relay-configured", "relay-config-error");
         return;
     }
     if (cJSON_IsString(type) && !strcmp(type->valuestring, "relay-clock")) {
@@ -1231,13 +1271,7 @@ static void process_line(const char *line)
         return;
     }
     if (cJSON_IsString(type) && strcmp(type->valuestring, "wifi-config") == 0) {
-        esp_err_t err = waiting_for || capture_active || note_active ? ESP_ERR_INVALID_STATE : board_wifi_store(frame);
-        cJSON_Delete(frame);
-        status(err == ESP_OK ? "wifi-configured" : "wifi-error", esp_err_to_name(err));
-        if (err == ESP_OK) {
-            vTaskDelay(pdMS_TO_TICKS(150));
-            esp_restart();
-        }
+        apply_configuration(frame, board_wifi_store, "wifi-configured", "wifi-error");
         return;
     }
     if (waiting_wifi) {

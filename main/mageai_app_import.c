@@ -7,6 +7,7 @@
 
 #include "es3c40p.h"
 #include "esp_http_server.h"
+#include "esp_timer.h"
 #include "lwip/sockets.h"
 #include "mbedtls/base64.h"
 
@@ -130,19 +131,34 @@ static esp_err_t open_client(httpd_handle_t handle, int socket)
 
 void board_app_import_poll(void)
 {
+    static int64_t next_check;
+    static bool listening;
     const unsigned requested = board_screen_app_import_session();
-    if (requested == active_session) return;
-    if (server) {
-        httpd_stop(server);
-        server = NULL;
-    }
-    clear_usb();
-    active_session = requested;
-    if (!requested) return;
+    const bool changed = requested != active_session;
+    if (!requested && !changed) return;
+    const int64_t now = esp_timer_get_time();
+    if (!changed && now < next_check) return;
+    next_check = now + 1000000;
 
-    char address[16];
-    if (!board_wifi_setup_active() && board_wifi_ip(address, sizeof(address))) {
-        snprintf(host, sizeof(host), "%s:%u", address, APP_IMPORT_PORT);
+    char address[16], endpoint[sizeof(host)] = "";
+    if (requested && !board_wifi_setup_active() && board_wifi_ip(address, sizeof(address))) {
+        snprintf(endpoint, sizeof(endpoint), "%s:%u", address, APP_IMPORT_PORT);
+    }
+    if (!changed && listening && !strcmp(host, endpoint)) return;
+    // Wait for handlers to exit before changing their session, token or Host check.
+    const bool was_online = listening;
+    if (server) {
+        if (httpd_stop(server) != ESP_OK) return;
+        server = NULL;
+        listening = false;
+    }
+    if (changed) {
+        clear_usb();
+        active_session = requested;
+    }
+    if (!requested) return;
+    if (endpoint[0]) {
+        strlcpy(host, endpoint, sizeof(host));
         snprintf(token, sizeof(token), "%08x", requested);
         httpd_config_t config = HTTPD_DEFAULT_CONFIG();
         config.server_port = APP_IMPORT_PORT;
@@ -157,17 +173,16 @@ void board_app_import_poll(void)
         if (httpd_start(&server, &config) == ESP_OK &&
             httpd_register_uri_handler(server, &get) == ESP_OK &&
             httpd_register_uri_handler(server, &post) == ESP_OK) {
+            listening = true;
             char url[APP_IMPORT_URL_BYTES];
             snprintf(url, sizeof(url), "http://%s%s", host, APP_IMPORT_ROUTE);
             board_screen_app_import_link(requested, url);
             return;
         }
-        if (server) {
-            httpd_stop(server);
-            server = NULL;
-        }
+        // Keep a partially registered listener until it can be stopped safely.
+        if (server && httpd_stop(server) == ESP_OK) server = NULL;
     }
-    board_screen_app_import_link(requested, NULL);
+    if (changed || was_online) board_screen_app_import_link(requested, NULL);
 }
 
 const char *board_app_import_serial(const char *line)

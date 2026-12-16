@@ -23,6 +23,9 @@ static void packages(void)
 #define FIELDS "\"slug\":\"ok\",\"title\":\"示例\",\"version\":1,"
 #define TILE "{" FIELDS "\"kind\":\"tile-stack\"}"
     CHECK_JSON(TILE, NULL);
+    CHECK_JSON("{\"slug\":\"ok\\u0000fake\",\"title\":\"T\",\"version\":1,\"kind\":\"tile-stack\"}", "json");
+    CHECK_JSON("{" FIELDS "\"kind\":\"tile-stack\",\"slug\":\"other\"}", "kind");
+    CHECK_JSON("{" FIELDS "\"kind\":\"page\",\"content\":\"literal \\\\u0000\"}", NULL);
     CHECK_JSON("\xef\xbb\xbf" TILE "\r\n", NULL);
     CHECK_JSON("{" FIELDS "\"kind\":\"reader\",\"pages\":[\"A\",\"B\"]}", NULL);
     CHECK_JSON("{" FIELDS "\"kind\":\"page\",\"content\":\"\\\"[[[[[[[[[[\"}", NULL);

@@ -1,4 +1,5 @@
 #include "mageai_studio.h"
+#include "mageai_app_import.h"
 #include "studio_voice_retry.h"
 
 #include <stdio.h>
@@ -149,7 +150,11 @@ static cJSON *read_response(esp_http_client_handle_t client, studio_result_t *re
     int status;
     const esp_err_t err = board_http_read_response(client, bytes, STUDIO_RESPONSE_BYTES, &length, &status);
     result->http_status = status;
-    cJSON *data = err == ESP_OK && length ? cJSON_ParseWithLength(bytes, length + 1) : NULL;
+    cJSON *data = NULL;
+    if (err == ESP_OK && length) {
+        data = result->kind == STUDIO_APP || result->kind == STUDIO_CATALOG ?
+            board_app_json_parse(bytes, length, false) : cJSON_ParseWithLength(bytes, length + 1);
+    }
     free(bytes);
     const cJSON *error = cJSON_GetObjectItemCaseSensitive(data, "error");
     const char *code = cJSON_IsString(error) ? error->valuestring : NULL;

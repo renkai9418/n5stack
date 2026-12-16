@@ -67,6 +67,8 @@ def main():
             time.monotonic() + 12,
         )
         if result.get("status") != expected:
+            if result.get("detail") == "unsaved-text":
+                raise RuntimeError("Review drafts and voice notes on the board before changing the pairing.")
             raise RuntimeError("The ESP32 rejected the relay change. Finish its current operation first.")
         wait_for(
             port, buffer,

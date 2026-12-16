@@ -55,6 +55,8 @@ def provision(serial_port, config, ssid, password):
             if response.get("status") == "wifi-configured":
                 return
             if response.get("status") == "wifi-error":
+                if response.get("detail") == "unsaved-text":
+                    raise RuntimeError("请先在设备上处理草稿和速记，再重新配网。")
                 raise RuntimeError("开发板未接受配网配置。请检查 Wi-Fi 名称和密码格式。")
     raise RuntimeError("开发板没有确认写入。")
 
