@@ -677,6 +677,13 @@ static void disable_control(lv_obj_t *control, bool disabled)
 
 static void show_toast(const char *title, const char *detail, uint32_t background);
 
+static bool can_record_draft(void)
+{
+    if (waiting_history || turn_active || unconfirmed_session_id[0]) return false;
+    if (turn_access == SESSION_WRITABLE) return true;
+    return turn_access == SESSION_RECHECK && !sync_failed && !strcmp(displayed_turn, "busy");
+}
+
 static void show_composer(void)
 {
     const bool chat = visible_view == VIEW_HISTORY;
@@ -684,14 +691,15 @@ static void show_composer(void)
     lv_obj_set_flag(composer, LV_OBJ_FLAG_HIDDEN, !chat);
     const bool voice = recording_active || transcription_pending;
     const bool locked = turn_access != SESSION_WRITABLE || waiting_history;
-    if (!chat || !draft_visible || turn_active || locked) redo_armed = false;
+    const bool can_record = can_record_draft();
+    if (!chat || !draft_visible || !can_record) redo_armed = false;
     lv_obj_set_flag(draft_view, LV_OBJ_FLAG_HIDDEN, !chat || !draft_visible || voice || redo_armed);
     lv_obj_set_flag(confirmation, LV_OBJ_FLAG_HIDDEN, !chat || !draft_visible || voice);
     lv_obj_set_flag(discard_button, LV_OBJ_FLAG_HIDDEN, redo_armed);
     lv_obj_set_flag(send_button, LV_OBJ_FLAG_HIDDEN, redo_armed);
     const char *redo_label = tr(redo_armed ? "取消" : "重录");
     if (strcmp(lv_label_get_text(redo_text), redo_label)) lv_label_set_text_static(redo_text, redo_label);
-    const bool record = chat && (voice || ((!draft_visible || redo_armed) && !turn_active && !locked));
+    const bool record = chat && (voice || ((!draft_visible || redo_armed) && can_record));
     lv_obj_set_flag(record_button, LV_OBJ_FLAG_HIDDEN, !record);
     lv_obj_set_flag(stop_button, LV_OBJ_FLAG_HIDDEN, !chat || !turn_active || voice || locked);
     const bool retry = chat && !voice && turn_access == SESSION_RECHECK;
@@ -707,7 +715,7 @@ static void show_composer(void)
     disable_control(send_button, !draft_visible || draft_action_queued || send_pending || checking ||
         locked || turn_active || voice || redo_armed);
     disable_control(discard_button, draft_action_queued || send_pending);
-    disable_control(redo_button, draft_action_queued || send_pending || checking || locked || turn_active || voice);
+    disable_control(redo_button, draft_action_queued || send_pending || !can_record || voice);
     disable_control(stop_button, stop_pending || !stop_turn[0]);
     const char *send_label = checking ? tr("待核对") : send_pending ? tr("发送中") : tr("发送");
     const char *stop_label = stop_pending ? tr("正在停止") : tr("停止");
@@ -4113,7 +4121,7 @@ static void display_turn(const char *state, const char *reason, bool approval_he
         if (approval_here) dismiss_toast();
         else show_toast("请在工作站审批", reason, WARN_SOFT);
     } else if (!strcmp(state, "busy")) {
-        show_toast("被占用", "请先退出占用会话的客户端，设备会自动重试。", WARN_SOFT);
+        show_toast("被占用", "可先录草稿，等会话恢复后再发送。", WARN_SOFT);
     } else if (!strcmp(state, "read-only") || !strcmp(state, "failed")) {
         show_toast(turn_label(state), reason, WARN_SOFT);
     }
@@ -4703,8 +4711,7 @@ void board_screen_status(const char *status, const char *detail)
         if (studio_app_state == FETCH_PENDING) studio_app_state = FETCH_ERROR;
         if (shell_page == SHELL_STORE || shell_page == SHELL_STUDIO_APP) show_shell(shell_page);
     } else if (!strcmp(status, "redo-draft")) {
-        if (draft_visible && !turn_active && turn_access == SESSION_WRITABLE && !send_pending &&
-            !unconfirmed_session_id[0] && !recording_active && !transcription_pending) {
+        if (draft_visible && can_record_draft() && !send_pending && !recording_active && !transcription_pending) {
             redo_armed = !redo_armed;
             set_turn_status(redo_armed ? "按住说话" : "确认草稿", DIM);
         }
@@ -4715,7 +4722,8 @@ void board_screen_status(const char *status, const char *detail)
         lv_label_set_text(draft_label, detail ? detail : "");
         lv_obj_scroll_to_y(draft_view, 0, LV_ANIM_OFF);
         dismiss_toast();
-        set_turn_status("确认草稿", DIM);
+        if (turn_access == SESSION_RECHECK && !strcmp(displayed_turn, "busy")) set_turn_status("被占用", WARN);
+        else set_turn_status("确认草稿", DIM);
         voice_presented_us = 0;
         voice_refresh_pending = shell_page == SHELL_AGENT;
     } else if (!strcmp(status, "send-unconfirmed")) {
