@@ -19,6 +19,8 @@ static int64_t now;
 static size_t available;
 static board_voice_stream_t *worker;
 static note_book_t drafts;
+static note_progress_t progress;
+static void board_screen_note_progress(note_progress_t p) { progress = p; }
 static char last[64], reason[64];
 
 static void status(const char *name, const char *detail)
@@ -61,6 +63,7 @@ static void start(void)
     available = 8U * 1024 * 1024;
     note_error[0] = 0;
     memset(&note_upload, 0, sizeof(note_upload));
+    note_upload.progress.draft = ++next_note_draft;
     uploads = count = stop_at = 0;
 }
 
@@ -90,6 +93,7 @@ static void segment(unsigned number)
     s->packets[0].bytes = number;
     s->complete = true;
     s->samples = NOTE_SEGMENT_BYTES / 2;
+    s->encoded_samples = board_note_encoded_samples(s->samples);
     atomic_store(&s->finished, true);
     board_voice_stream_release(s);
     poll_note();
@@ -166,13 +170,47 @@ int main(void)
     handle_recording((recording_result_t){0});
     now += NOTE_DRAIN_US;
     poll_note();
-    assert(!allocated && !note_active && !strcmp(reason, "note-timeout"));
+    assert(allocated == 1 && note_active && !strcmp(reason, "note-timeout"));
     assert(!strcmp(note_current(&drafts)->text, "1"));
+    assert(progress.paused && progress.can_retry && progress.pending == 1 && progress.converted == 1);
+    control_note(progress.draft - 1, true);
+    now += 600000000LL;
+    poll_note();
+    assert(allocated == 1 && !worker && note_active);
+    online = true;
+    drain(2, 2);
+    assert(!strcmp(note_current(&drafts)->text, "1\n2"));
 
     start();
     segment(1);
     handle_recording((recording_result_t){0});
     now += NOTE_DRAIN_US;
+    poll_note();
+    assert(note_active && progress.paused && progress.waiting_reply && allocated == 1 && !atomic_load(&worker->cancelled));
+    control_note(progress.draft, false);
+    assert(progress.paused && worker && !atomic_load(&worker->cancelled));
+    respond(NULL);
+    poll_note();
+    assert(!note_active && !allocated && !strcmp(note_current(&drafts)->text, "1"));
+
+    start();
+    busy = true;
+    segment(1);
+    handle_recording((recording_result_t){0});
+    now += NOTE_DRAIN_US;
+    poll_note();
+    assert(note_active && progress.paused && allocated == 1 && !worker);
+    busy = false;
+    control_note(progress.draft, false);
+    drain(1, 1);
+
+    start();
+    segment(1);
+    handle_recording((recording_result_t){0});
+    now += NOTE_DRAIN_US;
+    poll_note();
+    assert(note_active && allocated == 1 && progress.paused);
+    control_note(progress.draft, true);
     poll_note();
     assert(!note_active && allocated == 1 && atomic_load(&worker->cancelled));
     respond(NULL);
@@ -184,7 +222,13 @@ int main(void)
     respond("device-unauthorized");
     assert(released);
     handle_recording((recording_result_t){0});
-    assert(!allocated && !note_active && !strcmp(reason, "device-unauthorized") && uploads == 2);
+    assert(allocated == 2 && note_active && progress.paused && !progress.can_retry && uploads == 2);
+    control_note(progress.draft, false);
+    poll_note();
+    assert(!worker && allocated == 2);
+    control_note(progress.draft, true);
+    poll_note();
+    assert(!allocated && !note_active && !strcmp(reason, "note-discarded"));
     assert(!strcmp(note_current(&drafts)->text, "1"));
 
     start();
@@ -200,7 +244,10 @@ int main(void)
     note_current(&drafts)->length = NOTE_TEXT_LIMIT;
     respond(NULL);
     handle_recording((recording_result_t){0});
-    assert(!allocated && !note_active && !strcmp(reason, "note-space"));
+    assert(allocated && note_active && progress.paused && !progress.can_retry);
+    control_note(progress.draft, true);
+    poll_note();
+    assert(!allocated && !note_active);
     assert(!strcmp(note_current(&drafts)->text, "1"));
 
     start();
@@ -214,6 +261,59 @@ int main(void)
     poll_note();
     assert(!allocated && !note_active && !uploads && !strcmp(last, "note-complete"));
 
+    start();
+    segment(1); respond(NULL);
+    segment(2);
+    studio_result_t blank = {.kind = STUDIO_NOTE, .note_job = pending, .data = cJSON_CreateObject()};
+    cJSON_AddStringToObject(blank.data, "transcript", "");
+    board_voice_stream_release(worker);
+    worker = NULL;
+    note_result(&blank);
+    cJSON_Delete(blank.data);
+    segment(3); respond(NULL);
+    handle_recording((recording_result_t){0});
+    assert(!note_active && !allocated && progress.empty == 1 && progress.converted == 2);
+    assert(!strcmp(note_current(&drafts)->text, "1\n3") && !strcmp(reason, "note-empty-segment"));
+
+    // The proxy reports decoded samples on new installations. A short
+    // response can never consume the head, even if it carries text.
+    start();
+    segment(1);
+    handle_recording((recording_result_t){0});
+    studio_result_t mismatch = {.kind = STUDIO_NOTE, .note_job = pending,
+        .data = cJSON_Parse("{\"transcript\":\"incomplete\",\"audioSamples\":4800}")};
+    board_voice_stream_release(worker);
+    worker = NULL;
+    note_result(&mismatch);
+    assert(progress.paused && !progress.waiting_reply && progress.pending == 1 && !drafts.count);
+    control_note(progress.draft, false);
+    poll_note();
+    note_result(&mismatch);
+    cJSON_Delete(mismatch.data);
+    assert(worker && !drafts.count && progress.pending == 1);
+    studio_result_t full = {.kind = STUDIO_NOTE, .note_job = pending,
+        .data = cJSON_Parse("{\"transcript\":\"full\",\"audioSamples\":96320}")};
+    board_voice_stream_release(worker);
+    worker = NULL;
+    note_result(&full);
+    note_result(&full);
+    cJSON_Delete(full.data);
+    poll_note();
+    assert(!note_active && !allocated && !strcmp(note_current(&drafts)->text, "full"));
+
+    start();
+    segment(1);
+    studio_result_t silent = {.kind = STUDIO_NOTE, .note_job = pending,
+        .data = cJSON_Parse("{\"transcript\":\"\",\"audioSamples\":96320,\"speechResult\":\"silent\"}")};
+    board_voice_stream_release(worker);
+    worker = NULL;
+    note_result(&silent);
+    cJSON_Delete(silent.data);
+    segment(2); respond(NULL);
+    handle_recording((recording_result_t){0});
+    assert(!note_active && !allocated && progress.empty == 0 && progress.silent == 1);
+    assert(!strcmp(note_current(&drafts)->text, "2") && !strcmp(last, "note-complete"));
+
     unsigned limits[] = {4, 15, 601};
     for (int i = 0; i < 3; ++i) {
         start();
@@ -225,6 +325,6 @@ int main(void)
         assert(!strcmp(last, "note-complete") && uploads == count);
     }
     note_remove(&drafts);
-    printf("PASS note FIFO, retries, stop, capacity, timeout, auth, allocation, 4/15/600 segments (%zu bytes/slot)\n",
+    printf("PASS note FIFO, retries, stop, capacity, timeout, auth, silence, sample mismatch, allocation, 4/15/600 segments (%zu bytes/slot)\n",
         sizeof(board_voice_stream_t));
 }

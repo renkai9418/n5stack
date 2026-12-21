@@ -13,6 +13,27 @@ static inline bool session_turn_active(const char *state)
         !strcmp(state, "waiting-on-workstation") || !strcmp(state, "waiting-for-input"));
 }
 
+// A phase only refines what is displayed. Grants, monitoring and the stop
+// target are always derived from the original state and exact turn ID.
+static inline bool session_confirming(const char *phase)
+{
+    return phase && (!strcmp(phase, "confirming") || !strcmp(phase, "verifying"));
+}
+
+static inline const char *session_phase(const char *state, const char *phase)
+{
+    if (!state) return "unknown";
+    if (phase && !strcmp(state, "busy") && !strcmp(phase, "external-running")) return phase;
+    if (session_confirming(phase) &&
+        (!strcmp(state, "waiting-for-input") || !strcmp(state, "waiting-on-workstation"))) return phase;
+    return state;
+}
+
+static inline bool session_occupied(const char *display)
+{
+    return !strcmp(display, "busy") || !strcmp(display, "external-running");
+}
+
 #define SESSION_TURN_CAPACITY 513
 
 static inline const char *session_stop_target(const char *state, const char *turn)

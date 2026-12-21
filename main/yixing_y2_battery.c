@@ -1,49 +1,41 @@
 #include "es3c40p.h"
 
-#include <stdatomic.h>
 #include "esp_log.h"
-
-#define CHARGE_INPUT_MASK (1U << 4)  // PCA9557 P4 is low during charging
+#include "esp_timer.h"
 
 static i2c_master_dev_handle_t charge_expander;
-static uint8_t input_polarity;
-static atomic_int charging_state = -1;
+static i2c_master_bus_handle_t charge_bus;
 
-void board_y2_charging_init(i2c_master_bus_handle_t bus)
+static bool add_expander(void)
 {
+    if (!charge_bus) return false;
     const i2c_device_config_t config = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = 0x19, .scl_speed_hz = 100000,
     };
-    esp_err_t error = i2c_master_bus_add_device(bus, &config, &charge_expander);
-    if (error == ESP_OK) {
-        // Recover the physical pin level even if the expander inverts P4.
-        const uint8_t polarity_register = 0x02;
-        error = i2c_master_transmit_receive(charge_expander, &polarity_register, 1, &input_polarity, 1, 20);
-    }
-    if (error != ESP_OK) {
-        if (charge_expander) i2c_master_bus_rm_device(charge_expander);
-        charge_expander = NULL;
-        ESP_LOGW("y2-battery", "Charging status unavailable: %s", esp_err_to_name(error));
-    }
+    return i2c_master_bus_add_device(charge_bus, &config, &charge_expander) == ESP_OK;
 }
 
-void board_y2_charging_sample(void)
+void board_y2_charging_init(i2c_master_bus_handle_t bus)
 {
-    static int previous_input = -1;
-    if (!charge_expander) return;
-    const uint8_t input_register = 0x00;
-    uint8_t inputs;
-    if (i2c_master_transmit_receive(charge_expander, &input_register, 1, &inputs, 1, 20) == ESP_OK) {
-        const int charging = ((inputs ^ input_polarity) & CHARGE_INPUT_MASK) == 0;
-        if (charging == previous_input) atomic_store(&charging_state, charging);
-        previous_input = charging;
-    } else {
-        previous_input = -1;
-        atomic_store(&charging_state, -1);
-    }
+    charge_bus = bus;
+    if (!add_expander()) ESP_LOGW("y2-battery", "Charge input unavailable, will retry");
 }
 
-int board_y2_charging_state(void)
+static int read_register(uint8_t reg)
 {
-    return atomic_load(&charging_state);
+    uint8_t value;
+    return i2c_master_transmit_receive(charge_expander, &reg, 1, &value, 1, 20) == ESP_OK ? value : -1;
+}
+
+y2_charge_signal_t board_y2_charging_sample(void)
+{
+    static y2_charge_signal_t signal = Y2_CHARGE_INIT;
+    // Re-read configuration after a reset or bus error. Other pins control
+    // board peripherals, so never change polarity or direction here.
+    const bool ready = charge_expander || add_expander();
+    const int direction = ready ? read_register(0x03) : -1;
+    const int polarity = direction >= 0 ? read_register(0x02) : -1;
+    const int inputs = polarity >= 0 ? read_register(0x00) : -1;
+    y2_charge_sample(&signal, inputs, polarity, direction, esp_timer_get_time());
+    return signal;
 }

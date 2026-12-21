@@ -5,6 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include "cJSON.h"
+#include "note_buffer.h"
+static struct { unsigned in_flight, bytes; note_progress_t progress; } note_upload;
+static note_buffer_t note_buffer;
 
 #define CONFIG_MAGEAI_DISPLAY_BOARD 1
 #define BOARD_ANSWER_MAX_BYTES 768

@@ -1,3 +1,4 @@
+#include "yixing_y2_power.h"
 #include "mageai_studio.h"
 #include "mageai_app_import.h"
 #include "studio_voice_retry.h"
@@ -29,7 +30,7 @@
 
 typedef struct {
     studio_job_kind_t kind;
-    unsigned before;
+    unsigned before, read_id;
     unsigned note_job;
     char slug[33];
     board_voice_stream_t *stream;
@@ -114,7 +115,7 @@ static bool stream_audio(esp_http_client_handle_t client, board_voice_stream_t *
     while (!atomic_load(&stream->cancelled) && board_wifi_online() && esp_timer_get_time() < deadline) {
         const bool finished = atomic_load(&stream->finished);
         const unsigned available = atomic_load(&stream->published);
-        if (finished && (!stream->complete || stream->samples < 4000)) {
+        if (finished && (!stream->complete || stream->encoded_samples < BOARD_SPEECH_MIN_SAMPLES)) {
             strlcpy(result->error, !stream->complete && result->kind == STUDIO_NOTE ?
                 "recording-error" : "recording-too-short", sizeof(result->error));
             return false;
@@ -131,7 +132,7 @@ static bool stream_audio(esp_http_client_handle_t client, board_voice_stream_t *
         }
         const bool last = finished && sent == available && length + 6 <= STUDIO_AUDIO_CHUNK_BYTES;
         if (last) {
-            const unsigned count = stream->samples;
+            const unsigned count = stream->encoded_samples;
             const uint8_t end[] = {0, 0, count >> 24, count >> 16, count >> 8, count};
             memcpy(payload + length, end, sizeof(end));
             length += sizeof(end);
@@ -325,7 +326,8 @@ static void perform(const studio_job_t *job, studio_result_t *result)
 static void perform_voice(const studio_job_t *job, studio_result_t *result)
 {
     voice_retry_t retry = {0};
-    const bool requires_workstation = job->kind == STUDIO_VOICE && !job->standalone;
+    const bool requires_workstation = (job->kind == STUDIO_VOICE && !job->standalone) ||
+        (job->kind == STUDIO_NOTE && board_relay_voice_token());
     for (;;) {
         if (atomic_load(&job->stream->cancelled)) return;
         if (requires_workstation && board_wifi_unpaired()) {
@@ -352,6 +354,8 @@ static void studio_task(void *arg)
 {
     (void)arg;
     studio_job_t job;
+    y2_activity_t network = {0};
+    y2_activity_init(&network, "y2-studio");
     for (;;) {
         const TickType_t wait = voice_connection ? pdMS_TO_TICKS(STUDIO_VOICE_IDLE_MS) : portMAX_DELAY;
         if (xQueueReceive(jobs, &job, wait) != pdTRUE) {
@@ -359,6 +363,7 @@ static void studio_task(void *arg)
             voice_connection = NULL;
             continue;
         }
+        y2_activity_set(&network, true);
         studio_result_t result = {.kind = job.kind};
         if (job.queued_us) result.queue_us = esp_timer_get_time() - job.queued_us;
         strlcpy(result.slug, job.slug, sizeof(result.slug));
@@ -377,6 +382,7 @@ static void studio_task(void *arg)
                 strlcpy(result.error, board_wifi_online() ? "voice-connect-failed" : "wifi-offline", sizeof(result.error));
             }
         } else perform(&job, &result);
+        y2_activity_set(&network, false);
         if (job.kind == STUDIO_WARM) {
             cJSON_Delete(result.data);
             continue;
@@ -384,8 +390,13 @@ static void studio_task(void *arg)
         // A note's immutable packets still belong to the buffer on failure.
         // Cancelling its producer here would truncate the recording mid-segment.
         result.note_job = job.note_job;
+        result.read_id = job.read_id;
+        if (job.kind == STUDIO_NOTE && atomic_load(&job.stream->finished)) {
+            result.samples = job.stream->samples;
+            result.encoded_samples = job.stream->encoded_samples;
+        }
         if (job.kind == STUDIO_VOICE && !result.data) atomic_store(&job.stream->cancelled, true);
-        const TickType_t timeout = job.stream ? portMAX_DELAY : pdMS_TO_TICKS(300);
+        const TickType_t timeout = job.stream || job.read_id ? portMAX_DELAY : pdMS_TO_TICKS(300);
         board_voice_stream_release(job.stream);
         if (xQueueSend(results, &result, timeout) != pdTRUE) cJSON_Delete(result.data);
     }
@@ -412,7 +423,7 @@ esp_err_t board_studio_init(void)
 
 bool board_studio_voice_configured(void)
 {
-    return jobs && (board_relay_voice_token() || token[0]);
+    return jobs && (board_relay_voice_token() ? !board_wifi_unpaired() : token[0] != 0);
 }
 
 bool board_studio_transcribe(board_voice_stream_t *stream, bool standalone)
@@ -445,9 +456,9 @@ void board_studio_warm_voice(void)
     if (!studio_voice_needs_relay_pause() && board_studio_voice_configured() && board_wifi_online()) xQueueSend(jobs, &job, 0);
 }
 
-bool board_studio_catalog(unsigned before)
+bool board_studio_catalog(unsigned before, unsigned read_id)
 {
-    const studio_job_t job = {.kind = STUDIO_CATALOG, .before = before};
+    const studio_job_t job = {.kind = STUDIO_CATALOG, .before = before, .read_id = read_id};
     return jobs && xQueueSend(jobs, &job, 0) == pdTRUE;
 }
 
@@ -457,11 +468,11 @@ bool board_studio_clock(void)
     return board_studio_voice_configured() && xQueueSend(jobs, &job, 0) == pdTRUE;
 }
 
-bool board_studio_app(const char *slug)
+bool board_studio_app(const char *slug, unsigned read_id)
 {
     if (!jobs || !slug || !slug[0] || strlen(slug) > 32 ||
         strspn(slug, "abcdefghijklmnopqrstuvwxyz0123456789-") != strlen(slug)) return false;
-    studio_job_t job = {.kind = STUDIO_APP};
+    studio_job_t job = {.kind = STUDIO_APP, .read_id = read_id};
     strlcpy(job.slug, slug, sizeof(job.slug));
     return xQueueSend(jobs, &job, 0) == pdTRUE;
 }

@@ -1,12 +1,14 @@
 #include "es3c40p.h"
 
 #include <stdatomic.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
 #include "agent_link_session.h"
+#include "yixing_y2_page_sync.h"
 #include "agent_link_choice.h"
 #include "chat_markdown.h"
 #include "driver/gpio.h"
@@ -68,7 +70,18 @@ static lv_timer_t *panel_test_timer;
 static atomic_bool screen_awake;
 static atomic_bool agent_page_visible;
 #if CONFIG_MAGEAI_YIXING_Y2
-static atomic_bool page_sync_pending;
+static atomic_bool page_sync_pending, page_retrying;
+static atomic_uint page_generation = 1, page_due_ms;
+static y2_page_sync_t page_sync;
+static unsigned dispatch_generation, pending_generation;
+static y2_page_observation_t pending_observation;
+static void reset_page_sync(bool requested, bool same_page);
+static lv_timer_t *touch_timer;
+
+static uint32_t screen_tick_ms(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
 #endif
 static bool screen_powered = true;
 static uint16_t screen_idle_seconds = DEFAULT_SCREEN_IDLE_SECONDS;
@@ -82,6 +95,7 @@ static const struct { uint16_t seconds; const char *name; } idle_choices[] = {
 };
 
 static void close_approval_confirmation(lv_event_t *event);
+static void close_note_confirmation(void);
 
 // Draft actions refer to one uninterrupted review, even if the next draft has identical text.
 static unsigned draft_ticket = 1;
@@ -105,6 +119,7 @@ static void set_screen_awake(bool awake)
     if (!awake) {
         if (gpio_set_level(BACKLIGHT_PIN, 0) != ESP_OK) return;
         close_approval_confirmation(NULL);
+        close_note_confirmation();
         invalidate_draft_action();
         lv_timer_pause(refresh);
     }
@@ -119,7 +134,8 @@ static void set_screen_awake(bool awake)
     }
     screen_awake = awake;
 #if CONFIG_MAGEAI_YIXING_Y2
-    atomic_store(&page_sync_pending, awake);
+    if (touch_timer) lv_timer_set_period(touch_timer, awake ? 12 : 36);
+    reset_page_sync(awake, true);
 #endif
 }
 
@@ -165,6 +181,11 @@ bool board_screen_agent_visible(void)
 }
 
 #if CONFIG_MAGEAI_YIXING_Y2
+bool board_screen_page_retrying(void)
+{
+    return atomic_load(&page_sync_pending) || atomic_load(&page_retrying);
+}
+
 void board_screen_schedule_page_sync(void)
 {
     atomic_store(&page_sync_pending, true);
@@ -242,7 +263,7 @@ static lv_obj_t *usage_content;
 static cJSON *pending_choice;
 static cJSON *visible_choice;
 static bool pending_incomplete;
-static char pending_turn[48];
+static char pending_turn[48], pending_phase[48];
 static char pending_turn_id[SESSION_TURN_CAPACITY];
 static char stop_turn[SESSION_TURN_CAPACITY];
 static unsigned stop_ticket, pressed_stop_ticket;
@@ -252,7 +273,7 @@ static char pending_session_id[33];
 static char visible_session_id[33];
 static char reading_id[128];
 static char *reading_text;
-static unsigned reading_page;
+static unsigned reading_page, reading_pages;
 static bool reading_history, history_waiting, reading_truncated;
 static const char *reading_author;
 static char history_next[171];
@@ -399,13 +420,18 @@ static bool app_import_link_ready;
 static cJSON *app_import_package;
 #define NOTE_PAGE_BYTES 1440
 static note_book_t notes;
-static lv_obj_t *note_switch_button;
+static lv_obj_t *note_switch_button, *note_menu, *note_more, *note_heading;
+static bool note_menu_open, note_discard_armed;
+static note_progress_t note_progress;
 static bool studio_note_recording, studio_note_finalizing;
 static bool note_buffering, note_buffer_full;
 #if CONFIG_MAGEAI_ES3C40P
 static bool note_sd_busy;
 #endif
 static unsigned studio_next;
+#if CONFIG_MAGEAI_YIXING_Y2
+static unsigned studio_before, studio_requested_before, studio_read_id;
+#endif
 typedef enum { FETCH_NONE, FETCH_PENDING, FETCH_READY, FETCH_ERROR } fetch_state_t;
 static fetch_state_t studio_catalog_state;
 static fetch_state_t studio_app_state;
@@ -467,55 +493,80 @@ static void refresh_studio_voice(void)
     const note_draft_t *draft = note_current(&notes);
     const bool active = studio_note_recording || studio_note_finalizing;
     const bool has_text = draft->length != 0;
-    lv_label_set_text(studio_voice_label, tr(studio_note_finalizing ? "正在处理余下录音" :
-        studio_note_recording ? "结束录音" : has_text ? "新录一条" : "开始录音"));
-    bool busy = active;
-#if CONFIG_MAGEAI_ES3C40P
-    busy |= note_sd_busy;
-#endif
+    const bool paused = active && note_progress.paused;
+    const bool live = active && !paused;
     const bool full = notes.count == NOTE_DRAFT_LIMIT;
-    disable_control(studio_voice_button, !studio_note_recording && (busy || full || !board_studio_voice_configured()));
+    bool sd_busy = false;
+#if CONFIG_MAGEAI_ES3C40P
+    sd_busy = note_sd_busy;
+    disable_control(studio_note_save, sd_busy || active || !has_text);
+    disable_control(studio_note_history, sd_busy || active);
+#endif
+#if CONFIG_MAGEAI_ES3C40P
+    const bool can_more = !live; // Allow opening saved SD notes with no in-memory draft.
+#else
+    const bool can_more = !live && (has_text || paused);
+#endif
+    if (!can_more) note_menu_open = false;
+    const bool can_discard = paused || (!active && has_text);
+    lv_obj_set_flag(note_menu, LV_OBJ_FLAG_HIDDEN, !note_menu_open);
+    lv_obj_set_flag(studio_note_view, LV_OBJ_FLAG_HIDDEN, note_menu_open);
+    lv_obj_set_flag(note_more, LV_OBJ_FLAG_HIDDEN, !can_more);
+    lv_label_set_text(lv_obj_get_child(note_more, 0), tr(note_menu_open ? "返回" : "更多"));
+    const bool waiting_reply = paused && note_progress.waiting_reply;
+    lv_label_set_text(studio_voice_label, tr(waiting_reply ? "核对中" : paused ? "补传" : studio_note_recording ? "结束" :
+        studio_note_finalizing ? "转写中" : has_text ? "新录" : "开始录音"));
+    disable_control(studio_voice_button, sd_busy || waiting_reply || (paused ? !note_progress.can_retry :
+        !studio_note_recording && (live || full || !board_studio_voice_configured())));
     lv_obj_set_flag(note_switch_button, LV_OBJ_FLAG_HIDDEN, active || notes.count < 2);
-    disable_control(note_switch_button, busy);
-    if (!active && notes.count > 1) {
+    disable_control(note_switch_button, sd_busy);
+    if (!active && notes.count > 1)
         lv_label_set_text_fmt(lv_obj_get_child(note_switch_button, 0), tr("切换草稿 %u/%u"),
             notes.selected + 1, notes.count);
+    lv_obj_set_flag(studio_note_discard, LV_OBJ_FLAG_HIDDEN, !can_discard);
+    disable_control(studio_note_discard, sd_busy || !can_discard);
+    lv_label_set_text(lv_obj_get_child(studio_note_discard, 0), tr(note_discard_armed ? "确认丢弃" :
+        paused ? "放弃剩余音频" : "丢弃草稿"));
+
+    unsigned pages = draft->length ? (draft->length - 1) / NOTE_PAGE_BYTES + 1 : 1;
+    if (pages > 1 && note_boundary(draft, (pages - 1) * NOTE_PAGE_BYTES) >= draft->length) --pages;
+    if (active) {
+        lv_label_set_text_fmt(note_heading, tr("已转 %u  待转 %u  失败 %u  空段 %u"),
+            note_progress.converted, note_progress.pending, note_progress.failed, note_progress.empty);
+    } else if (has_text) {
+        lv_label_set_text_fmt(note_heading, tr("草稿 %u/%u   第 %u/%u 页   %u 字"),
+            notes.selected + 1, notes.count, draft->page + 1, pages, draft->characters);
     }
-    const char *message = draft->interrupted ? "录音中断，已转写的文字仍可查看" :
+    lv_obj_set_flag(note_heading, LV_OBJ_FLAG_HIDDEN, !active && !has_text);
+    const char *message = waiting_reply ? "等待转写结果，重启后清除" :
+        paused ? (note_progress.can_retry ? "待补传，重启后清除" : "补传受阻，重启后清除") :
         note_buffer_full ? "缓存已满，录音已停止。正在处理余下录音。" :
         note_buffering && studio_note_finalizing ? "录音已停止，等待补传。" :
         note_buffering ? "录音中，音频暂存，等待补传。" :
-        studio_note_recording ? "录音转写中" : !board_studio_voice_configured() && !active && !has_text ?
-        "请先绑定工作站" : !active && full ? "草稿已满，请先处理一条。" :
-        !active && has_text ? "临时草稿，重启后清除" : NULL;
-    const bool can_review = !active && has_text;
-    bool can_discard = can_review;
-#if CONFIG_MAGEAI_ES3C40P
-    can_discard &= !note_sd_busy;
-    disable_control(studio_note_save, !can_discard);
-    disable_control(studio_note_history, note_sd_busy || active);
-#endif
-    lv_obj_set_flag(studio_note_discard, LV_OBJ_FLAG_HIDDEN, !can_review);
-    disable_control(studio_note_discard, !can_discard);
-    if (studio_note_status) {
-        lv_obj_set_flag(studio_note_status, LV_OBJ_FLAG_HIDDEN, !message);
-        lv_label_set_text(studio_note_status, message ? tr(message) : "");
-    }
-    lv_obj_set_flag(studio_note_pages, LV_OBJ_FLAG_HIDDEN, active || draft->length <= NOTE_PAGE_BYTES);
+        studio_note_recording ? "录音转写中" : studio_note_finalizing ? "正在处理余下录音" :
+        !board_studio_voice_configured() && !has_text ? "请先绑定工作站" :
+        full ? "草稿已满，请先处理一条。" : draft->interrupted ? "录音中断，已转写的文字仍可查看" :
+        "临时草稿，重启后清除";
+    if (draft->empty && !active)
+        lv_label_set_text_fmt(studio_note_status, tr("%u 段未识别，重启后清除"), draft->empty);
+    else lv_label_set_text(studio_note_status, tr(message));
+    const bool paged = !live && pages > 1 && !note_menu_open;
+    lv_obj_set_flag(studio_note_prev, LV_OBJ_FLAG_HIDDEN, !paged);
+    lv_obj_set_flag(studio_note_next, LV_OBJ_FLAG_HIDDEN, !paged);
     disable_control(studio_note_prev, draft->page == 0);
-    size_t start = active && draft->length > NOTE_PAGE_BYTES ? draft->length - NOTE_PAGE_BYTES :
+    disable_control(studio_note_next, draft->page + 1 >= pages);
+    size_t start = live && draft->length > NOTE_PAGE_BYTES ? draft->length - NOTE_PAGE_BYTES :
         (size_t)draft->page * NOTE_PAGE_BYTES;
-    size_t end = active ? draft->length : start + NOTE_PAGE_BYTES;
+    size_t end = live ? draft->length : start + NOTE_PAGE_BYTES;
     if (end > draft->length) end = draft->length;
     start = note_boundary(draft, start);
     end = note_boundary(draft, end);
-    disable_control(studio_note_next, end >= draft->length);
     if (has_text && end > start) {
         char page[NOTE_PAGE_BYTES + 4];
         memcpy(page, draft->text + start, end - start);
         page[end - start] = '\0';
         lv_label_set_text(studio_note_label, page);
-        if (active) lv_obj_scroll_to_y(studio_note_view, lv_obj_get_scroll_y(studio_note_view) +
+        if (live) lv_obj_scroll_to_y(studio_note_view, lv_obj_get_scroll_y(studio_note_view) +
             lv_obj_get_scroll_bottom(studio_note_view), LV_ANIM_OFF);
     } else {
         lv_label_set_text(studio_note_label, tr("草稿会显示在这里"));
@@ -552,10 +603,36 @@ bool board_screen_note_append(const char *text)
     return ok;
 }
 
+void board_screen_note_progress(note_progress_t progress)
+{
+    if (!display_handle || !lvgl_port_lock(0)) return;
+    if (studio_note_recording || studio_note_finalizing) {
+        if (progress.paused != note_progress.paused || progress.waiting_reply != note_progress.waiting_reply) {
+            note_menu_open = note_discard_armed = false;
+            if (studio_voice_button) lv_obj_scroll_to_y(studio_note_view, 0, LV_ANIM_OFF);
+            note_current(&notes)->page = 0;
+        }
+        note_progress = progress;
+        note_draft_t *draft = note_current(&notes);
+        draft->converted = progress.converted;
+        draft->empty = progress.empty;
+        draft->silent = progress.silent;
+        refresh_studio_voice();
+    }
+    lvgl_port_unlock();
+}
+
+static void close_note_confirmation(void)
+{
+    if (!note_discard_armed) return;
+    note_menu_open = note_discard_armed = false;
+    refresh_studio_voice();
+}
+
 static void reset_note_controls(void)
 {
+    note_menu_open = note_discard_armed = false;
     if (!studio_voice_button) return;
-    lv_label_set_text(lv_obj_get_child(studio_note_discard, 0), tr("丢弃"));
     lv_obj_scroll_to_y(studio_note_view, 0, LV_ANIM_OFF);
 }
 
@@ -681,7 +758,7 @@ static bool can_record_draft(void)
 {
     if (waiting_history || turn_active || unconfirmed_session_id[0]) return false;
     if (turn_access == SESSION_WRITABLE) return true;
-    return turn_access == SESSION_RECHECK && !sync_failed && !strcmp(displayed_turn, "busy");
+    return turn_access == SESSION_RECHECK && !sync_failed && session_occupied(displayed_turn);
 }
 
 static void show_composer(void)
@@ -949,7 +1026,8 @@ static void update_battery(lv_timer_t *timer)
     const char *label_text = text;
     if (percent < 0 && charging) label_text = tr("充电中");
     else if (percent < 0 && sample.power == Y2_USB_IDLE) label_text = "USB";
-    else if (percent == 0 && !charging && !sample.estimate.held) label_text = tr("电量低");
+    else if (sample.low && !sample.usb_host && sample.calibrated && sample.millivolts >= 2500 &&
+             sample.millivolts <= 4200) label_text = tr("电量低");
     else if (percent >= 0) snprintf(text, sizeof(text), "%d%%%s", percent, sample.estimate.held ? "*" : "");
 #else
     const bool charging = false;
@@ -972,6 +1050,9 @@ static void check_screen_idle(void)
 
 static void recheck_session(lv_event_t *event)
 {
+#if CONFIG_MAGEAI_YIXING_Y2
+    if (!event && board_screen_page_retrying()) return;
+#endif
     if (shell_page != SHELL_AGENT || !screen_awake || visible_view != VIEW_HISTORY ||
         !visible_session_id[0] || turn_access != SESSION_RECHECK || session_retry.checking ||
         recording_active || transcription_pending || send_pending || choice_pending) return;
@@ -1370,15 +1451,36 @@ static lv_obj_t *shell_button(lv_obj_t *parent, const char *text, uint32_t color
     return obj;
 }
 
+static void note_more_toggle(lv_event_t *event)
+{
+    (void)event;
+    note_discard_armed = false;
+    note_menu_open = !note_menu_open;
+    refresh_studio_voice();
+}
+
+static void note_control_post(bool discard)
+{
+    char command[48];
+    snprintf(command, sizeof(command), "%s %u", discard ? "note-discard-confirm" : "note-retry", note_progress.draft);
+    if (!post(command)) show_toast("请稍等", NULL, WARN_SOFT);
+    note_menu_open = note_discard_armed = false;
+    refresh_studio_voice();
+}
+
 static void note_record_toggle(lv_event_t *event)
 {
     (void)event;
-    if (!post(studio_note_recording ? "note-stop" : "note-start")) show_toast("请稍等", NULL, WARN_SOFT);
+    if (note_progress.paused) note_control_post(false);
+    else if (!post(studio_note_recording ? "note-stop" : "note-start")) show_toast("请稍等", NULL, WARN_SOFT);
 }
 
 static void note_draft_page(lv_event_t *event)
 {
-    note_current(&notes)->page += (intptr_t)lv_event_get_user_data(event);
+    note_draft_t *draft = note_current(&notes);
+    const intptr_t delta = (intptr_t)lv_event_get_user_data(event);
+    if (delta < 0 ? !draft->page : note_boundary(draft, (draft->page + 1) * NOTE_PAGE_BYTES) >= draft->length) return;
+    draft->page += delta;
     refresh_studio_voice();
     lv_obj_scroll_to_y(studio_note_view, 0, LV_ANIM_OFF);
 }
@@ -1386,16 +1488,18 @@ static void note_draft_page(lv_event_t *event)
 static void note_discard(lv_event_t *event)
 {
     (void)event;
-    if (studio_note_recording || studio_note_finalizing) return;
+    if (!note_menu_open || studio_note_recording || (studio_note_finalizing && !note_progress.paused)) return;
 #if CONFIG_MAGEAI_ES3C40P
     if (note_sd_busy) return;
 #endif
-    if (strcmp(lv_label_get_text(lv_obj_get_child(studio_note_discard, 0)), tr("确认丢弃"))) {
-        lv_label_set_text(lv_obj_get_child(studio_note_discard, 0), tr("确认丢弃"));
-        return;
+    if (!note_discard_armed) {
+        note_discard_armed = true;
+        refresh_studio_voice();
+    } else if (note_progress.paused) note_control_post(true);
+    else {
+        note_erase_draft();
+        refresh_studio_voice();
     }
-    note_erase_draft();
-    refresh_studio_voice();
 }
 
 static void select_screen_idle(lv_event_t *event)
@@ -1417,8 +1521,48 @@ static void select_screen_idle(lv_event_t *event)
     }
 }
 
+#if CONFIG_MAGEAI_YIXING_Y2
+// UI work is serialized with the display lock. Only the cheap wake/deadline
+// hints and request generation are shared with the command loop.
+static void reset_page_sync(bool requested, bool same_page)
+{
+    if (atomic_fetch_add(&page_generation, 1) == UINT_MAX) atomic_store(&page_generation, 1);
+    page_sync = (y2_page_sync_t){.last_ok_us = same_page ? page_sync.last_ok_us : 0};
+    session_retry.checking = false;
+    atomic_store(&page_due_ms, 0);
+    atomic_store(&page_retrying, false);
+    atomic_store(&page_sync_pending, requested);
+    if (studio_catalog_state == FETCH_PENDING) studio_catalog_state = studio_catalog ? FETCH_READY : FETCH_NONE;
+    if (studio_app_state == FETCH_PENDING) studio_app_state = studio_app ? FETCH_READY : FETCH_NONE;
+    studio_read_id = 0;
+}
+
+static void finish_page_sync(y2_page_observation_t result, unsigned periodic_s)
+{
+    const int64_t now = esp_timer_get_time();
+    const bool scheduled = y2_page_complete(&page_sync, now, result, periodic_s);
+    atomic_store(&page_retrying, scheduled && page_sync.retries != 0);
+    const unsigned ms = (unsigned)(page_sync.due_us / 1000);
+    atomic_store(&page_due_ms, page_sync.due_us ? (ms ? ms : 1) : 0);
+    if (!scheduled) {
+        show_toast("数据未更新", page_sync.last_ok_us ? "已保留上次内容，请稍后重试。" : "请稍后重试。", WARN_SOFT);
+        page_sync.retries = 0;
+    }
+}
+
+static unsigned next_studio_read(void)
+{
+    static unsigned next;
+    if (!++next) ++next;
+    return next;
+}
+#endif
+
 static void on_tab(lv_event_t *event)
 {
+#if CONFIG_MAGEAI_YIXING_Y2
+    reset_page_sync(false, false);
+#endif
     installed_tab = lv_event_get_user_data(event) != NULL;
     show_shell(SHELL_STORE);
 }
@@ -1458,13 +1602,24 @@ static const char *studio_text(const cJSON *app, const char *name)
 static void request_catalog(unsigned before)
 {
     if (studio_catalog_state == FETCH_PENDING) return;
+#if CONFIG_MAGEAI_YIXING_Y2
+    studio_requested_before = before;
+    studio_read_id = next_studio_read();
+    studio_catalog_state = board_studio_catalog(before, studio_read_id) ? FETCH_PENDING : FETCH_ERROR;
+    if (studio_catalog_state == FETCH_ERROR) finish_page_sync((y2_page_observation_t){.pending = true}, 0);
+#else
     char command[40];
     snprintf(command, sizeof(command), "studio-catalog %u", before);
     studio_catalog_state = post(command) ? FETCH_PENDING : FETCH_ERROR;
+#endif
 }
 
 static void catalog_button(lv_event_t *event)
 {
+#if CONFIG_MAGEAI_YIXING_Y2
+    if (studio_catalog_state == FETCH_PENDING) return;
+    reset_page_sync(false, false);
+#endif
     request_catalog(lv_event_get_user_data(event) ? studio_next : 0);
     show_shell(SHELL_STORE);
 }
@@ -1483,9 +1638,15 @@ static bool select_studio_slug(const char *slug)
 
 static void request_studio_app(void)
 {
+#if CONFIG_MAGEAI_YIXING_Y2
+    studio_read_id = next_studio_read();
+    studio_app_state = board_studio_app(studio_slug, studio_read_id) ? FETCH_PENDING : FETCH_ERROR;
+    if (studio_app_state == FETCH_ERROR) finish_page_sync((y2_page_observation_t){.pending = true}, 0);
+#else
     char command[48];
     snprintf(command, sizeof(command), "studio-app %s", studio_slug);
     studio_app_state = post(command) ? FETCH_PENDING : FETCH_ERROR;
+#endif
 }
 
 static void open_launcher_app(lv_event_t *event)
@@ -1504,27 +1665,34 @@ static void select_studio_app(lv_event_t *event)
         studio_app = cJSON_Duplicate(installed_package(studio_slug), true);
         studio_app_state = studio_app ? FETCH_READY : FETCH_ERROR;
     } else {
-        request_studio_app();
+        studio_app_state = FETCH_NONE;
     }
     show_shell(SHELL_STUDIO_APP);
 }
 
 #if CONFIG_MAGEAI_YIXING_Y2
-const char *board_screen_take_page_sync(void)
+const char *board_screen_take_page_sync(bool host)
 {
-    if (!atomic_load(&page_sync_pending) || !display_handle || !lvgl_port_lock(0)) return NULL;
+    const unsigned due = atomic_load(&page_due_ms);
+    if (!atomic_load(&page_sync_pending) && (!due || (int32_t)(screen_tick_ms() - due) < 0)) return NULL;
+    if (!display_handle || !lvgl_port_lock(0)) return NULL;
     const char *action = NULL;
-    if (screen_awake && atomic_exchange(&page_sync_pending, false)) {
+    const int64_t now = esp_timer_get_time();
+    const bool fresh = screen_awake && atomic_exchange(&page_sync_pending, false);
+    if (screen_awake && (fresh || (page_sync.due_us && now >= page_sync.due_us))) {
+        if (fresh || !page_sync.retries) y2_page_begin(&page_sync, now);
+        page_sync.due_us = 0;
+        atomic_store(&page_due_ms, 0);
         switch (shell_page) {
         case SHELL_AGENT:
-            action = visible_view == VIEW_HISTORY ? "history" : "list";
+            if (host) action = visible_view == VIEW_HISTORY ? "history" : "list";
             break;
         case SHELL_USAGE:
         case SHELL_WORKSTATION:
-            action = "list";
+            if (host) action = "list";
             break;
         case SHELL_STORE:
-            if (!installed_tab) request_catalog(0);
+            if (!installed_tab) request_catalog(fresh ? studio_before : studio_requested_before);
             break;
         case SHELL_STUDIO_APP:
             if (!installed_tab && studio_slug[0] && studio_app_state != FETCH_PENDING) request_studio_app();
@@ -1532,9 +1700,21 @@ const char *board_screen_take_page_sync(void)
         default:
             break;
         }
+        if (action) dispatch_generation = atomic_load(&page_generation);
     }
     lvgl_port_unlock();
     return action;
+}
+
+void board_screen_page_sync_missed(void)
+{
+    if (display_handle && lvgl_port_lock(0)) {
+        if (screen_awake && dispatch_generation == atomic_load(&page_generation)) {
+            finish_page_sync((y2_page_observation_t){.pending = true}, 0);
+        }
+        lvgl_port_unlock();
+    }
+    dispatch_generation = 0;
 }
 #endif
 
@@ -2315,6 +2495,18 @@ static void render_sd_browser(lv_obj_t *content, bool images)
 void board_screen_studio_result(const studio_result_t *result)
 {
     if (!shell || !lvgl_port_lock(0)) return;
+#if CONFIG_MAGEAI_YIXING_Y2
+    if (result->read_id && (result->read_id != studio_read_id || !screen_awake || installed_tab ||
+        (result->kind == STUDIO_CATALOG ? shell_page != SHELL_STORE : shell_page != SHELL_STUDIO_APP))) {
+        lvgl_port_unlock();
+        return;
+    }
+    if (!result->read_id && studio_read_id) {
+        lvgl_port_unlock();
+        return;
+    }
+    studio_read_id = 0;
+#endif
     if (result->kind == STUDIO_CATALOG) {
         const cJSON *items = cJSON_GetObjectItemCaseSensitive(result->data, "apps");
         const cJSON *next = cJSON_GetObjectItemCaseSensitive(result->data, "nextCursor");
@@ -2326,12 +2518,22 @@ void board_screen_studio_result(const studio_result_t *result)
         }
         studio_catalog_state = copy ? FETCH_READY : FETCH_ERROR;
         if (shell_page == SHELL_STORE && !installed_tab) show_shell(SHELL_STORE);
+#if CONFIG_MAGEAI_YIXING_Y2
+        if (copy) studio_before = studio_requested_before;
+        if (result->read_id) finish_page_sync((y2_page_observation_t){.pending = !copy}, 0);
+#endif
     } else if (result->kind == STUDIO_APP && !strcmp(result->slug, studio_slug) && !installed_tab) {
-        cJSON_Delete(studio_app);
-        studio_app = board_app_package_valid(result->data) && !strcmp(field(result->data, "slug"), studio_slug) ?
+        cJSON *copy = board_app_package_valid(result->data) && !strcmp(field(result->data, "slug"), studio_slug) ?
             cJSON_Duplicate(result->data, true) : NULL;
-        studio_app_state = studio_app ? FETCH_READY : FETCH_ERROR;
+        if (copy) {
+            cJSON_Delete(studio_app);
+            studio_app = copy;
+        }
+        studio_app_state = copy ? FETCH_READY : FETCH_ERROR;
         if (shell_page == SHELL_STUDIO_APP) show_shell(SHELL_STUDIO_APP);
+#if CONFIG_MAGEAI_YIXING_Y2
+        if (result->read_id) finish_page_sync((y2_page_observation_t){.pending = !copy}, 0);
+#endif
     }
     lvgl_port_unlock();
 }
@@ -2489,7 +2691,7 @@ static void change_message_page(lv_event_t *event)
 {
     const int delta = (intptr_t)lv_event_get_user_data(event);
     if (!reading_text || (delta < 0 && !reading_page) ||
-        (delta > 0 && (reading_page + 1) * MESSAGE_PAGE_BYTES >= strlen(reading_text))) return;
+        (delta > 0 && reading_page + 1 >= reading_pages)) return;
     reading_page += delta;
     show_shell(SHELL_MESSAGE);
 }
@@ -2509,6 +2711,92 @@ static void browse_history(lv_event_t *event)
     show_toast("正在加载原文", NULL, SOFT);
 }
 
+static void style_chat_span(lv_span_t *span, chat_markdown_style_t style)
+{
+    lv_style_t *span_style = lv_span_get_style(span);
+    switch (style) {
+    case CHAT_MD_STRONG:
+        lv_style_set_text_font(span_style, &font_chat_bold);
+        break;
+    case CHAT_MD_HEADING:
+        lv_style_set_text_font(span_style, &font_title);
+        break;
+    case CHAT_MD_CODE:
+        lv_style_set_text_font(span_style, &font_chat_code);
+        lv_style_set_text_color(span_style, lv_color_hex(ACCENT));
+        break;
+    case CHAT_MD_QUOTE:
+        lv_style_set_text_color(span_style, lv_color_hex(DIM));
+        break;
+    case CHAT_MD_BODY:
+        break;
+    }
+}
+
+// Twelve Markdown previews and an expanded page can coexist. Keep the
+// normal internal pool. LVGL's TLSF block limit follows the configured
+// heap size, so add PSRAM in bounded chunks for the display lifetime.
+static void extend_display_pool(void)
+{
+#if LV_USE_STDLIB_MALLOC == LV_STDLIB_BUILTIN
+    const size_t size = 64 * 1024;
+    for (unsigned i = 0; i < 3; ++i) {
+        void *pool = heap_caps_malloc(size, MALLOC_CAP_8BIT | MALLOC_CAP_SPIRAM);
+        if (pool && lv_mem_add_pool(pool, size)) continue;
+        free(pool);
+        ESP_LOGW(TAG, "Limited LVGL pool, showing only what fits");
+        break;
+    }
+#endif
+}
+
+static bool display_space_for_card(void)
+{
+#if LV_USE_STDLIB_MALLOC == LV_STDLIB_BUILTIN
+    lv_mem_monitor_t memory;
+    lv_mem_monitor(&memory);
+    return memory.free_size > 20 * 1024 && memory.free_biggest_size > 4096;
+#else
+    return true;
+#endif
+}
+
+static bool chat_spans_fit(const chat_markdown_t *rich)
+{
+#if LV_USE_STDLIB_MALLOC == LV_STDLIB_BUILTIN
+    lv_mem_monitor_t memory;
+    lv_mem_monitor(&memory);
+    const size_t last = rich->runs[rich->count - 1].offset;
+    const size_t text_size = last + strlen(rich->text + last) + 1;
+    // Reserve space for the composer, the expansion button and sheet.
+    return memory.free_size > text_size + 192 * rich->count + 12 * 1024 &&
+        memory.free_biggest_size > text_size;
+#else
+    (void)rich;
+    return true;
+#endif
+}
+
+static lv_obj_t *chat_group(lv_obj_t *item)
+{
+    lv_obj_t *message = lv_spangroup_create(item);
+    lv_obj_remove_style_all(message);
+    lv_obj_set_width(message, lv_pct(100));
+    lv_obj_set_style_text_font(message, &font_body, 0);
+    lv_obj_set_style_text_color(message, lv_color_hex(INK), 0);
+    lv_obj_set_height(message, LV_SIZE_CONTENT);
+    return message;
+}
+
+static void render_chat_spans(lv_obj_t *message, const chat_markdown_t *rich)
+{
+    for (size_t i = 0; i < rich->count; ++i) {
+        lv_span_t *span = lv_spangroup_add_span(message);
+        style_chat_span(span, rich->runs[i].style);
+        lv_span_set_text(span, rich->text + rich->runs[i].offset);
+    }
+}
+
 static void render_message_page(lv_obj_t *content)
 {
     if (reading_history && history_next[0]) {
@@ -2517,27 +2805,53 @@ static void render_message_page(lv_obj_t *content)
     }
     if (reading_author) label(content, tr(reading_author), &font_small, DIM);
     const size_t length = strlen(reading_text);
-    const size_t start = message_boundary(reading_text, length, reading_page * MESSAGE_PAGE_BYTES);
-    const size_t end = message_boundary(reading_text, length, (reading_page + 1) * MESSAGE_PAGE_BYTES);
-    if (length > MESSAGE_PAGE_BYTES) {
+    chat_markdown_t rich;
+    const chat_markdown_result_t mode = chat_markdown_page(reading_text, reading_page, &rich, &reading_pages);
+    if (mode != CHAT_MD_FORMATTED) {
+        reading_pages = (unsigned)((length + MESSAGE_PAGE_BYTES - 1) / MESSAGE_PAGE_BYTES);
+        if (!reading_pages) reading_pages = 1;
+        if (reading_page >= reading_pages) reading_page = 0;
+    }
+    if (reading_pages > 1) {
         lv_obj_t *bar = row(content);
         lv_obj_t *prev = control(bar, PANEL, true);
         label(prev, LV_SYMBOL_LEFT, &lv_font_montserrat_14, INK);
         lv_obj_add_event_cb(prev, change_message_page, LV_EVENT_CLICKED, (void *)-1);
         disable_control(prev, !reading_page);
-        lv_label_set_text_fmt(label(bar, "", &font_small, DIM), "%u / %u", reading_page + 1,
-            (unsigned)((length + MESSAGE_PAGE_BYTES - 1) / MESSAGE_PAGE_BYTES));
+        lv_label_set_text_fmt(label(bar, "", &font_small, DIM), "%u / %u", reading_page + 1, reading_pages);
         lv_obj_t *next = control(bar, PANEL, true);
         label(next, LV_SYMBOL_RIGHT, &lv_font_montserrat_14, INK);
         lv_obj_add_event_cb(next, change_message_page, LV_EVENT_CLICKED, (void *)1);
-        disable_control(next, end == length);
+        disable_control(next, reading_page + 1 >= reading_pages);
     }
-    char page[MESSAGE_PAGE_BYTES + 4];
-    memcpy(page, reading_text + start, end - start);
-    page[end - start] = 0;
-    lv_obj_t *body_text = label(content, page, &font_body, INK);
-    label_width(body_text, LV_LABEL_LONG_WRAP);
-    if (reading_truncated && end == length) {
+    if (mode == CHAT_MD_FORMATTED && chat_spans_fit(&rich)) {
+        lv_obj_t *message = chat_group(content);
+        render_chat_spans(message, &rich);
+        lv_spangroup_refresh(message);
+    } else {
+        if (mode != CHAT_MD_PLAIN)
+            label_width(label(content, tr("当前页简化显示"), &font_small, DIM), LV_LABEL_LONG_WRAP);
+        char page[MESSAGE_PAGE_BYTES + 4];
+        if (mode == CHAT_MD_FORMATTED) {
+            // Preserve the same page boundaries when the LVGL heap is tight.
+            size_t used = 0;
+            for (size_t i = 0; i < rich.count; ++i) {
+                const char *run = rich.text + rich.runs[i].offset;
+                const size_t bytes = strlen(run);
+                memcpy(page + used, run, bytes);
+                used += bytes;
+            }
+            page[used] = 0;
+        } else {
+            const size_t start = message_boundary(reading_text, length, reading_page * MESSAGE_PAGE_BYTES);
+            const size_t end = message_boundary(reading_text, length, (reading_page + 1) * MESSAGE_PAGE_BYTES);
+            memcpy(page, reading_text + start, end - start);
+            page[end - start] = 0;
+        }
+        label_width(label(content, page, &font_body, INK), LV_LABEL_LONG_WRAP);
+    }
+    chat_markdown_free(&rich);
+    if (reading_truncated && reading_page + 1 == reading_pages) {
         label_width(label(content, tr("其余内容请在工作站查看"), &font_small, DIM), LV_LABEL_LONG_WRAP);
     }
 }
@@ -2565,6 +2879,9 @@ static void show_shell(shell_page_t page)
         screen_activity_us = esp_timer_get_time();
     }
     if (shell_page == SHELL_AGENT && page != SHELL_AGENT) invalidate_draft_action();
+#if CONFIG_MAGEAI_YIXING_Y2
+    if (shell_page != page) reset_page_sync(page == SHELL_AGENT || page == SHELL_WORKSTATION || page == SHELL_USAGE, false);
+#endif
     shell_page = page;
     atomic_store(&agent_page_visible, page == SHELL_AGENT);
     sync_choice_sheet();
@@ -2857,39 +3174,51 @@ static void show_shell(shell_page_t page)
             lv_obj_add_event_cb(action, toggle_timer, LV_EVENT_CLICKED, NULL);
             break;
         case SHELL_STUDIO_VOICE: {
-            studio_voice_button = shell_button(content, tr("开始录音"), ACCENT);
-            studio_voice_label = lv_obj_get_child(studio_voice_button, 0);
-            lv_obj_add_event_cb(studio_voice_button, note_record_toggle, LV_EVENT_CLICKED, NULL);
-            note_switch_button = shell_button(content, "", PANEL);
-            lv_obj_add_event_cb(note_switch_button, switch_note, LV_EVENT_CLICKED, NULL);
-            lv_obj_t *controls = row(content);
-#if CONFIG_MAGEAI_ES3C40P
-            studio_note_save = shell_button(controls, tr("保存"), PANEL);
-            studio_note_history = shell_button(controls, tr("历史"), PANEL);
-            lv_obj_set_width(studio_note_save, lv_pct(31));
-            lv_obj_set_width(studio_note_history, lv_pct(31));
-            lv_obj_add_event_cb(studio_note_save, note_save, LV_EVENT_CLICKED, NULL);
-            lv_obj_add_event_cb(studio_note_history, note_open_history, LV_EVENT_CLICKED, NULL);
-#endif
-            studio_note_discard = shell_button(controls, tr("丢弃"), BAD_SOFT);
-            lv_obj_set_width(studio_note_discard, lv_pct(SCREEN_W == 240 ? 100 : 31));
-            lv_obj_add_event_cb(studio_note_discard, note_discard, LV_EVENT_CLICKED, NULL);
+            note_menu_open = note_discard_armed = false;
+            lv_obj_remove_flag(content, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_set_style_pad_row(content, 4, 0);
+            note_heading = label(content, "", &font_small, ACCENT);
+            label_width(note_heading, LV_LABEL_LONG_WRAP);
             studio_note_status = label(content, "", &font_small, DIM);
             label_width(studio_note_status, LV_LABEL_LONG_WRAP);
-            studio_note_pages = row(content);
-            studio_note_prev = shell_button(studio_note_pages, tr("上一页"), PANEL);
-            studio_note_next = shell_button(studio_note_pages, tr("下一页"), PANEL);
-            lv_obj_set_width(studio_note_prev, lv_pct(47));
-            lv_obj_set_width(studio_note_next, lv_pct(47));
-            lv_obj_add_event_cb(studio_note_prev, note_draft_page, LV_EVENT_CLICKED, (void *)-1);
-            lv_obj_add_event_cb(studio_note_next, note_draft_page, LV_EVENT_CLICKED, (void *)1);
             studio_note_view = column(content, 0);
-            lv_obj_set_width(studio_note_view, lv_pct(100));
-            lv_obj_set_height(studio_note_view, SCREEN_H == 320 ? 114 : 224);
+            lv_obj_set_flex_grow(studio_note_view, 1);
             lv_obj_add_flag(studio_note_view, LV_OBJ_FLAG_SCROLLABLE);
             lv_obj_set_scroll_dir(studio_note_view, LV_DIR_VER);
             studio_note_label = label(studio_note_view, "", &font_body, INK);
             label_width(studio_note_label, LV_LABEL_LONG_WRAP);
+            note_menu = column(content, 5);
+            lv_obj_set_flex_grow(note_menu, 1);
+            lv_obj_add_flag(note_menu, LV_OBJ_FLAG_SCROLLABLE);
+            note_switch_button = shell_button(note_menu, "", PANEL);
+            lv_obj_add_event_cb(note_switch_button, switch_note, LV_EVENT_CLICKED, NULL);
+#if CONFIG_MAGEAI_ES3C40P
+            studio_note_save = shell_button(note_menu, tr("保存"), PANEL);
+            studio_note_history = shell_button(note_menu, tr("历史"), PANEL);
+            lv_obj_add_event_cb(studio_note_save, note_save, LV_EVENT_CLICKED, NULL);
+            lv_obj_add_event_cb(studio_note_history, note_open_history, LV_EVENT_CLICKED, NULL);
+#endif
+            studio_note_discard = shell_button(note_menu, tr("丢弃"), BAD_SOFT);
+            lv_obj_add_event_cb(studio_note_discard, note_discard, LV_EVENT_CLICKED, NULL);
+
+            studio_note_pages = row(content);
+            lv_obj_set_style_pad_column(studio_note_pages, 4, 0);
+            studio_note_prev = control(studio_note_pages, PANEL, true);
+            studio_note_next = control(studio_note_pages, PANEL, true);
+            label(studio_note_prev, LV_SYMBOL_LEFT, &lv_font_montserrat_14, INK);
+            label(studio_note_next, LV_SYMBOL_RIGHT, &lv_font_montserrat_14, INK);
+            lv_obj_add_event_cb(studio_note_prev, note_draft_page, LV_EVENT_CLICKED, (void *)-1);
+            lv_obj_add_event_cb(studio_note_next, note_draft_page, LV_EVENT_CLICKED, (void *)1);
+            note_more = shell_button(studio_note_pages, tr("更多"), PANEL);
+            lv_obj_set_width(note_more, SCREEN_W == 240 ? 54 : 76);
+            lv_obj_set_style_pad_hor(note_more, 3, 0);
+            lv_obj_add_event_cb(note_more, note_more_toggle, LV_EVENT_CLICKED, NULL);
+            studio_voice_button = shell_button(studio_note_pages, tr("开始录音"), ACCENT);
+            lv_obj_set_width(studio_voice_button, 0);
+            lv_obj_set_flex_grow(studio_voice_button, 1);
+            lv_obj_set_style_pad_hor(studio_voice_button, 3, 0);
+            studio_voice_label = lv_obj_get_child(studio_voice_button, 0);
+            lv_obj_add_event_cb(studio_voice_button, note_record_toggle, LV_EVENT_CLICKED, NULL);
             refresh_studio_voice();
             break;
         }
@@ -2902,6 +3231,7 @@ static void show_shell(shell_page_t page)
             break;
 #endif
         case SHELL_STUDIO_APP: {
+            if (!installed_tab && studio_app_state == FETCH_NONE) request_studio_app();
             if (!studio_app) {
                 label_width(label(content, tr(studio_app_state == FETCH_PENDING ? "正在加载应用" : "应用暂不可用"),
                     &font_body, DIM), LV_LABEL_LONG_WRAP);
@@ -3293,11 +3623,11 @@ esp_err_t board_screen_start(i2c_master_bus_handle_t i2c, board_command_fn comma
     post = command;
 #if CONFIG_MAGEAI_YIXING_Y2
     const spi_host_device_t host = SPI3_HOST;
-    const gpio_config_t reset = {.pin_bit_mask = 1ULL << GPIO_NUM_7, .mode = GPIO_MODE_OUTPUT};
+    const gpio_config_t reset = {.pin_bit_mask = 1ULL << BOARD_Y2_SHARED_RESET_PIN, .mode = GPIO_MODE_OUTPUT};
     ESP_RETURN_ON_ERROR(gpio_config(&reset), TAG, "shared LCD and touch reset");
-    ESP_RETURN_ON_ERROR(gpio_set_level(GPIO_NUM_7, 0), TAG, "assert shared reset");
+    ESP_RETURN_ON_ERROR(gpio_set_level(BOARD_Y2_SHARED_RESET_PIN, 0), TAG, "assert shared reset");
     vTaskDelay(pdMS_TO_TICKS(20));
-    ESP_RETURN_ON_ERROR(gpio_set_level(GPIO_NUM_7, 1), TAG, "release shared reset");
+    ESP_RETURN_ON_ERROR(gpio_set_level(BOARD_Y2_SHARED_RESET_PIN, 1), TAG, "release shared reset");
     vTaskDelay(pdMS_TO_TICKS(100));
 #else
     const spi_host_device_t host = SPI2_HOST;
@@ -3315,7 +3645,7 @@ esp_err_t board_screen_start(i2c_master_bus_handle_t i2c, board_command_fn comma
     ESP_RETURN_ON_ERROR(spi_bus_initialize(host, &spi, SPI_DMA_CH_AUTO), TAG, "LCD SPI");
     const esp_lcd_panel_io_spi_config_t lcd_io = {
 #if CONFIG_MAGEAI_YIXING_Y2
-        .cs_gpio_num = GPIO_NUM_10, .dc_gpio_num = GPIO_NUM_11, .spi_mode = 3, .pclk_hz = 80000000,
+        .cs_gpio_num = BOARD_Y2_LCD_CS_PIN, .dc_gpio_num = GPIO_NUM_11, .spi_mode = 3, .pclk_hz = 80000000,
 #else
         .cs_gpio_num = 10, .dc_gpio_num = 46, .spi_mode = 0, .pclk_hz = 40000000,
 #endif
@@ -3343,8 +3673,19 @@ esp_err_t board_screen_start(i2c_master_bus_handle_t i2c, board_command_fn comma
 
     lvgl_port_cfg_t lvgl = ESP_LVGL_PORT_INIT_CONFIG();
     lvgl.task_stack = 16 * 1024;
+#if CONFIG_MAGEAI_YIXING_Y2
+    // The port still creates a tick timer. Read monotonic time directly so
+    // 2 ms periodic interrupts are unnecessary even during a countdown.
+    lvgl.timer_period_ms = 1000;
+#else
     lvgl.timer_period_ms = 2;
+#endif
     ESP_RETURN_ON_ERROR(lvgl_port_init(&lvgl), TAG, "LVGL start");
+#if CONFIG_MAGEAI_YIXING_Y2
+    if (!lvgl_port_lock(0)) return ESP_FAIL;
+    lv_tick_set_cb(screen_tick_ms);
+    lvgl_port_unlock();
+#endif
     const lvgl_port_display_cfg_t display = {
         .io_handle = io, .panel_handle = panel, .hres = SCREEN_W, .vres = SCREEN_H,
         .buffer_size = SCREEN_W * BUFFER_ROWS, .double_buffer = true,
@@ -3363,6 +3704,7 @@ esp_err_t board_screen_start(i2c_master_bus_handle_t i2c, board_command_fn comma
     lcd_panel_io = io;
     if (lvgl_port_lock(0)) {
         lv_display_add_event_cb(disp, voice_refresh_ready, LV_EVENT_REFR_READY, io);
+        extend_display_pool();
         create_ui();
         set_screen_awake(true);
         lvgl_port_unlock();
@@ -3395,6 +3737,9 @@ esp_err_t board_screen_start(i2c_master_bus_handle_t i2c, board_command_fn comma
         touch_driver_read = lv_indev_get_read_cb(indev);
         lv_indev_set_read_cb(indev, screen_touch_read);
         lv_timer_set_period(lv_indev_get_read_timer(indev), 12);
+#if CONFIG_MAGEAI_YIXING_Y2
+        touch_timer = lv_indev_get_read_timer(indev);
+#endif
         lvgl_port_unlock();
     }
     return ESP_OK;
@@ -3413,7 +3758,7 @@ static void clear_pending_view(void)
     cJSON_Delete(pending_choice);
     pending_choice = NULL;
     pending_view = VIEW_NONE;
-    pending_turn[0] = pending_turn_id[0] = '\0';
+    pending_turn[0] = pending_phase[0] = pending_turn_id[0] = '\0';
     pending_reason[0] = '\0';
     pending_title[0] = '\0';
     pending_session_id[0] = '\0';
@@ -3426,6 +3771,7 @@ static const char *turn_label(const char *state)
         {"idle", "空闲"}, {"running", "执行中"}, {"completed", "已完成"},
         {"cancelled", "已取消"}, {"cancelling", "正在停止"}, {"failed", "失败"},
         {"waiting-on-workstation", "待审批"}, {"waiting-for-input", "待你选择"},
+        {"confirming", "已提交"}, {"verifying", "核对中"}, {"external-running", "他端执行"},
         {"busy", "被占用"}, {"read-only", "只读"}, {"unknown", "状态未知"}
     };
     for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); ++i) {
@@ -3444,7 +3790,7 @@ static lv_obj_t *home_label(lv_obj_t *parent, const char *text)
 static uint32_t phase_color(const char *state)
 {
     if (!strcmp(state, "completed")) return GOOD;
-    if (!strcmp(state, "running")) return ACCENT;
+    if (!strcmp(state, "running") || session_confirming(state) || !strcmp(state, "external-running")) return ACCENT;
     if (!strcmp(state, "failed")) return BAD;
     if (session_turn_active(state) || !strcmp(state, "busy") || !strcmp(state, "unknown")) return WARN;
     return DIM;
@@ -3851,7 +4197,7 @@ static void add_session(lv_obj_t *parent, const cJSON *record)
 
     lv_obj_t *footer = compact ? row(item) : item;
     if (compact) lv_obj_set_style_pad_column(footer, 6, 0);
-    const char *state = field(record, "state");
+    const char *state = session_phase(field(record, "state"), field(record, "phase"));
     const char *reason = field(record, "reason");
     const char *agent = field(record, "agent");
     if (!strcmp(agent, "codex")) agent = "Codex";
@@ -3889,7 +4235,7 @@ static void render_home(const cJSON *records)
         if (!strcmp(kind, "agent")) ++agents;
         if (!strcmp(kind, "session")) {
             ++sessions;
-            if (needs_attention(field(record, "state"))) ++attention;
+            if (needs_attention(session_phase(field(record, "state"), field(record, "phase")))) ++attention;
         }
     }
 
@@ -3911,7 +4257,12 @@ static void render_home(const cJSON *records)
     lv_label_set_text_fmt(label(list_header, "", &font_small, attention ? WARN : DIM),
         attention ? tr("%u 条需处理") : tr("%u 个已授权"), attention ? attention : sessions);
     cJSON_ArrayForEach(record, records) {
-        if (!strcmp(field(record, "kind"), "session")) add_session(list, record);
+        if (strcmp(field(record, "kind"), "session")) continue;
+        if (!display_space_for_card()) {
+            label_width(label(list, tr("内存不足，仅显示部分会话"), &font_small, WARN), LV_LABEL_LONG_WRAP);
+            break;
+        }
+        add_session(list, record);
     }
     if (!sessions) label(list, tr("在工作站选择要同步的会话。"), &font_small, DIM);
 }
@@ -3926,48 +4277,24 @@ static void render_usage(lv_obj_t *parent)
     if (!lv_obj_get_child_count(parent)) label(parent, tr("用量暂不可用"), &font_body, DIM);
 }
 
-static void style_chat_span(lv_span_t *span, chat_markdown_style_t style)
-{
-    lv_style_t *span_style = lv_span_get_style(span);
-    switch (style) {
-    case CHAT_MD_STRONG:
-        lv_style_set_text_font(span_style, &font_chat_bold);
-        break;
-    case CHAT_MD_HEADING:
-        lv_style_set_text_font(span_style, &font_title);
-        break;
-    case CHAT_MD_CODE:
-        lv_style_set_text_font(span_style, &font_chat_code);
-        lv_style_set_text_color(span_style, lv_color_hex(ACCENT));
-        break;
-    case CHAT_MD_QUOTE:
-        lv_style_set_text_color(span_style, lv_color_hex(DIM));
-        break;
-    case CHAT_MD_BODY:
-        break;
-    }
-}
-
-static bool chat_spans_fit(const chat_markdown_t *rich)
-{
-#if LV_USE_STDLIB_MALLOC == LV_STDLIB_BUILTIN
-    lv_mem_monitor_t memory;
-    lv_mem_monitor(&memory);
-    const size_t last = rich->runs[rich->count - 1].offset;
-    const size_t text_size = last + strlen(rich->text + last) + 1;
-    // Keep room in the shared LVGL pool for the rest of the visible history.
-    return memory.free_size > text_size + 96 * rich->count + 4096 &&
-        memory.free_biggest_size > text_size;
-#else
-    (void)rich;
-    return true;
-#endif
-}
-
 static void read_more(lv_event_t *event)
 {
     if (reading_id[0] || history_waiting || recording_active || transcription_pending || shell_page != SHELL_AGENT) return;
     const char *id = lv_event_get_user_data(event);
+    const cJSON *record = message_by_id(visible_items, id);
+    if (!record) return;
+    if (!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(record, "truncated"))) {
+        reading_text = strdup(field(record, "text"));
+        if (!reading_text) {
+            show_toast("无法展开消息", "请稍后重试或在工作站查看。", WARN_SOFT);
+            return;
+        }
+        reading_author = !strcmp(field(record, "role"), "assistant") ? "Codex" : "你";
+        reading_page = 0;
+        reading_history = reading_truncated = false;
+        show_shell(SHELL_MESSAGE);
+        return;
+    }
     char command[sizeof(visible_session_id) + sizeof(reading_id) + sizeof("read-more ")];
     snprintf(command, sizeof(command), "read-more %s %s", visible_session_id, id);
     if (!post(command)) {
@@ -4009,10 +4336,14 @@ void board_screen_message_result(const char *session, const cJSON *messages)
     if (!state_label || !lvgl_port_lock(0)) return;
     if (reading_id[0] && shell_page == SHELL_AGENT && visible_view == VIEW_HISTORY &&
         !strcmp(session, visible_session_id)) {
+        const cJSON *message = message_by_id(messages, reading_id);
         const char *text = message_expanded(visible_items, messages, reading_id);
         reading_id[0] = 0;
         if (text && !recording_active && !transcription_pending && (reading_text = strdup(text))) {
             reading_page = 0;
+            reading_history = false;
+            reading_truncated = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(message, "truncated"));
+            reading_author = !strcmp(field(message, "role"), "assistant") ? "Codex" : "你";
             show_shell(SHELL_MESSAGE);
         } else {
             show_toast("无法展开消息", "请稍后重试或在工作站查看。", WARN_SOFT);
@@ -4033,36 +4364,30 @@ static lv_obj_t *add_message(const cJSON *record)
     lv_obj_set_style_pad_left(item, 7, 0);
     lv_obj_set_style_pad_right(item, 4, 0);
 
-    lv_obj_t *message = lv_spangroup_create(item);
-    lv_obj_remove_style_all(message);
-    lv_obj_set_width(message, lv_pct(100));
-    lv_obj_set_style_text_font(message, &font_body, 0);
-    lv_obj_set_style_text_color(message, lv_color_hex(INK), 0);
-    lv_spangroup_set_mode(message, LV_SPAN_MODE_BREAK);
+    lv_obj_t *message = chat_group(item);
     lv_span_t *author = lv_spangroup_add_span(message);
     lv_style_set_text_font(lv_span_get_style(author), &font_small);
     lv_style_set_text_color(lv_span_get_style(author), lv_color_hex(DIM));
     const char *text = field(record, "text");
     chat_markdown_t rich;
-    const bool formatted = chat_markdown_parse(text, &rich) && chat_spans_fit(&rich);
+    unsigned pages;
+    const chat_markdown_result_t mode = chat_markdown_page(text, 0, &rich, &pages);
+    const bool formatted = mode == CHAT_MD_FORMATTED && chat_spans_fit(&rich);
     char attribution[48];
     snprintf(attribution, sizeof(attribution), "%s%s", assistant ?
         (author_name[0] ? author_name : "Codex") : tr("你"), formatted ? "\n" : "  ");
     lv_span_set_text(author, attribution);
     if (formatted) {
-        for (size_t i = 0; i < rich.count; ++i) {
-            lv_span_t *span = lv_spangroup_add_span(message);
-            style_chat_span(span, rich.runs[i].style);
-            lv_span_set_text(span, rich.text + rich.runs[i].offset);
-        }
+        render_chat_spans(message, &rich);
     } else {
         lv_span_set_text(lv_spangroup_add_span(message), text);
     }
     chat_markdown_free(&rich);
-    if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(record, "truncated"))) {
-        lv_span_set_text_static(lv_spangroup_add_span(message), "…");
+    const bool remote = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(record, "truncated"));
+    if (remote || (mode == CHAT_MD_FORMATTED && (pages > 1 || !formatted))) {
+        if (remote || formatted) lv_span_set_text_static(lv_spangroup_add_span(message), "…");
         const char *id = field(record, "id");
-        if (id[0] && strlen(id) < sizeof(reading_id) && board_wifi_full_history_available()) {
+        if (id[0] && strlen(id) < sizeof(reading_id) && (!remote || board_wifi_full_history_available())) {
             lv_obj_t *more = control(item, PANEL, true);
             label(more, tr("展开消息"), &font_body, INK);
             lv_obj_add_event_cb(more, read_more, LV_EVENT_CLICKED, (void *)id);
@@ -4120,10 +4445,26 @@ static void display_turn(const char *state, const char *reason, bool approval_he
     if (!strcmp(state, "waiting-on-workstation")) {
         if (approval_here) dismiss_toast();
         else show_toast("请在工作站审批", reason, WARN_SOFT);
-    } else if (!strcmp(state, "busy")) {
-        show_toast("被占用", "可先录草稿，等会话恢复后再发送。", WARN_SOFT);
+    } else if (session_occupied(state)) {
+        show_toast(turn_label(state), "可先录草稿，等会话恢复后再发送。", WARN_SOFT);
     } else if (!strcmp(state, "read-only") || !strcmp(state, "failed")) {
         show_toast(turn_label(state), reason, WARN_SOFT);
+    }
+}
+
+static void render_recent_messages(const cJSON *records)
+{
+    // Prefer the newest messages if the optional PSRAM pool is unavailable.
+    const int first = lv_obj_get_child_count(items);
+    for (int i = cJSON_GetArraySize(records) - 1; i >= 0; i--) {
+        if (!display_space_for_card()) {
+            lv_obj_t *hint = label(items, tr("内存不足，仅显示最近消息"), &font_small, WARN);
+            label_width(hint, LV_LABEL_LONG_WRAP);
+            lv_obj_move_to_index(hint, first);
+            break;
+        }
+        lv_obj_t *message = add_message(cJSON_GetArrayItem(records, i));
+        lv_obj_move_to_index(message, first);
     }
 }
 
@@ -4137,8 +4478,7 @@ static void draw_items(const cJSON *records, bool chat, int32_t scroll, bool fol
             lv_obj_t *browse = shell_button(items, tr("会话历史"), PANEL);
             lv_obj_add_event_cb(browse, browse_history, LV_EVENT_CLICKED, NULL);
         }
-        const cJSON *record;
-        cJSON_ArrayForEach(record, records) add_message(record);
+        render_recent_messages(records);
     }
     lv_obj_update_layout(items);
     lv_obj_t *last = lv_obj_get_child(items, -1);
@@ -4204,6 +4544,9 @@ void board_screen_navigate(const char *session)
     }
     visible_items = NULL;
     invalidate_draft_action();
+#if CONFIG_MAGEAI_YIXING_Y2
+    reset_page_sync(false, false);
+#endif
     visible_view = chat ? VIEW_HISTORY : VIEW_SESSIONS;
     strlcpy(visible_session_id, chat ? session : "", sizeof(visible_session_id));
     dismiss_toast();
@@ -4247,12 +4590,30 @@ void board_screen_navigate(const char *session)
     lvgl_port_unlock();
 }
 
+static bool pending_matches_view(void)
+{
+#if CONFIG_MAGEAI_YIXING_Y2
+    if (pending_view != VIEW_NONE) {
+        if (!screen_awake || pending_generation != atomic_load(&page_generation)) return false;
+        if (pending_view == VIEW_SESSIONS && (shell_page == SHELL_USAGE || shell_page == SHELL_WORKSTATION)) return true;
+        if (shell_page != SHELL_AGENT) return false;
+    }
+#endif
+    return pending_view == VIEW_NONE || (pending_view == visible_view &&
+        (pending_view != VIEW_HISTORY || !strcmp(pending_session_id, visible_session_id)));
+}
+
 void board_screen_request(const char *action, bool wifi, bool quiet, const char *session)
 {
     (void)wifi;
     clear_pending_view();
     pending_request_quiet = quiet;
     if (!strcmp(action, "list") || !strcmp(action, "history")) {
+#if CONFIG_MAGEAI_YIXING_Y2
+        pending_generation = dispatch_generation ? dispatch_generation : atomic_load(&page_generation);
+        dispatch_generation = 0;
+        pending_observation = (y2_page_observation_t){0};
+#endif
         pending_view = !strcmp(action, "list") ? VIEW_SESSIONS : VIEW_HISTORY;
         pending_items = cJSON_CreateArray();
         pending_incomplete = pending_items == NULL;
@@ -4261,7 +4622,7 @@ void board_screen_request(const char *action, bool wifi, bool quiet, const char 
         }
     }
     if ((!quiet || pending_view == VIEW_HISTORY) && state_label && lvgl_port_lock(0)) {
-        if (pending_view == VIEW_HISTORY && !strcmp(session, visible_session_id) && turn_access == SESSION_RECHECK) {
+        if (pending_view == VIEW_HISTORY && pending_matches_view() && turn_access == SESSION_RECHECK) {
             session_retry.checking = true;
         }
         if (!strcmp(action, "transcribe")) {
@@ -4282,11 +4643,52 @@ void board_screen_request(const char *action, bool wifi, bool quiet, const char 
     }
 }
 
-static bool pending_matches_view(void)
+#if CONFIG_MAGEAI_YIXING_Y2
+static void observe_page_snapshot(y2_page_observation_t *observation, const cJSON *item)
 {
-    return pending_view == VIEW_NONE || (pending_view == visible_view &&
-        (pending_view != VIEW_HISTORY || !strcmp(pending_session_id, visible_session_id)));
+    const cJSON *pending = cJSON_GetObjectItemCaseSensitive(item, "refreshPending");
+    const cJSON *quota = cJSON_GetObjectItemCaseSensitive(item, "quota");
+    if (!cJSON_IsBool(pending)) {
+        if (!strcmp(field(item, "state"), "unknown") ||
+            (!strcmp(field(item, "kind"), "agent") && (!cJSON_IsObject(quota) ||
+                cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(quota, "stale"))))) observation->legacy = true;
+        return;
+    }
+    if (!cJSON_IsTrue(pending) && !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(item, "stale"))) return;
+    observation->pending = true;
+    const cJSON *delay = cJSON_GetObjectItemCaseSensitive(item, "retryAfterMs");
+    if (cJSON_IsNumber(delay) && delay->valueint > 0 && (unsigned)delay->valueint > observation->retry_ms) {
+        observation->retry_ms = (unsigned)delay->valueint;
+    }
 }
+
+static bool finish_page_read(bool success, const char *detail)
+{
+    if (!success && detail && (session_denied(detail) || !strcmp(detail, WIFI_WORKSTATION_UNPAIRED) ||
+        !strcmp(detail, "device-unauthorized") || !strcmp(detail, "unauthorized"))) {
+        reset_page_sync(false, true);
+        return false;
+    }
+    y2_page_observation_t result = {.pending = !success};
+    unsigned period_s = 0;
+    if (success && pending_view == VIEW_SESSIONS) {
+        const cJSON *item;
+        cJSON_ArrayForEach(item, pending_items) {
+            if (shell_page == SHELL_USAGE && strcmp(field(item, "kind"), "agent")) continue;
+            if (shell_page != SHELL_WORKSTATION) observe_page_snapshot(&result, item);
+        }
+        period_s = shell_page == SHELL_AGENT ? 30 : 60;
+    } else if (success) {
+        // Active turns and rechecks have independent, session-aware polling.
+        if (session_access(pending_turn) == SESSION_WRITABLE && !session_turn_active(pending_turn)) {
+            result = pending_observation;
+            period_s = 60;
+        }
+    }
+    finish_page_sync(result, period_s);
+    return !result.pending && !result.legacy;
+}
+#endif
 
 static bool should_report_sync_failure(void)
 {
@@ -4370,6 +4772,12 @@ static void session_unavailable(const char *id)
 static void finish_view(const char *detail)
 {
     if (pending_view == VIEW_NONE) return;
+#if CONFIG_MAGEAI_YIXING_Y2
+    if (!pending_matches_view()) {
+        clear_pending_view();
+        return;
+    }
+#endif
     if (pending_view == VIEW_HISTORY && ((detail && !strcmp(detail, "session-unavailable")) ||
         !strcmp(pending_turn, "session-unavailable"))) {
         session_unavailable(pending_session_id);
@@ -4382,7 +4790,27 @@ static void finish_view(const char *detail)
     }
     const bool manual = pending_view == VIEW_SESSIONS && agent_refreshing;
     const bool success = detail && !strcmp(detail, "ok") && !pending_incomplete;
-    if (manual) stop_agent_refresh(success);
+#if CONFIG_MAGEAI_YIXING_Y2
+    const bool updated = finish_page_read(success, detail);
+    if (success && pending_view == VIEW_SESSIONS && visible_view == VIEW_HISTORY) {
+        // Usage and connection status share the list endpoint. Keep the
+        // selected conversation, its draft, approvals and scroll position.
+        cJSON_Delete(home_cache);
+        home_cache = pending_items;
+        pending_items = NULL;
+        if (usage_content) {
+            const int32_t position = lv_obj_get_scroll_y(usage_content);
+            lv_obj_clean(usage_content);
+            render_usage(usage_content);
+            lv_obj_scroll_to_y(usage_content, position, LV_ANIM_OFF);
+        }
+        clear_pending_view();
+        return;
+    }
+#else
+    const bool updated = success;
+#endif
+    if (manual) stop_agent_refresh(updated);
     if (success) {
         const bool chat = pending_view == VIEW_HISTORY;
         if (!chat && cached_chat_id[0] && !listed_session(pending_items, cached_chat_id)) clear_chat_cache();
@@ -4408,13 +4836,13 @@ static void finish_view(const char *detail)
                 }
                 if (draft_visible && !turn_active && turn_access == SESSION_WRITABLE)
                     set_turn_status(redo_armed ? "按住说话" : "确认草稿", DIM);
-                else display_turn(pending_turn, pending_reason, is_approval_choice(pending_choice));
+                else display_turn(pending_phase, pending_reason, is_approval_choice(pending_choice));
             }
         }
         const bool changed = !same_view || !visible_items || !cJSON_Compare(pending_items, visible_items, true);
         visible_view = pending_view;
         strlcpy(visible_session_id, pending_session_id, sizeof(visible_session_id));
-        render_choice(chat && turn_access == SESSION_WRITABLE ? pending_choice : NULL);
+        render_choice(chat && turn_access == SESSION_WRITABLE && !session_confirming(pending_phase) ? pending_choice : NULL);
         show_composer();
 
         if (changed) {
@@ -4429,7 +4857,7 @@ static void finish_view(const char *detail)
                 lv_obj_scroll_to_y(usage_content, position, LV_ANIM_OFF);
             }
         }
-        if (manual) show_toast("已更新", NULL, GOOD_SOFT);
+        if (manual && updated) show_toast("已更新", NULL, GOOD_SOFT);
     } else if (pending_view == VIEW_HISTORY && session_denied(detail)) {
         set_session_access(session_access(detail));
         set_stop_turn("");
@@ -4536,6 +4964,9 @@ void board_screen_pairing(const char *code)
 // Called under the LVGL lock only for a revoked binding, never for a lost connection.
 static void clear_workstation_view(void)
 {
+#if CONFIG_MAGEAI_YIXING_Y2
+    reset_page_sync(false, false);
+#endif
     invalidate_draft_action();
     reading_id[0] = 0;
     if (shell_page == SHELL_MESSAGE) show_shell(SHELL_AGENT);
@@ -4568,7 +4999,9 @@ static const char *voice_error_message(const char *detail)
     if (!detail) detail = "";
     if (!strcmp(detail, "wifi-offline")) return "请先连接 Wi-Fi";
     if (!strcmp(detail, "note-buffer-full")) return "缓存已满，录音已提前停止。";
-    if (!strcmp(detail, "note-timeout")) return "补传超时，未转写的音频已清除。";
+    if (!strcmp(detail, "note-timeout")) return "音频已暂存，请联网补传。";
+    if (!strcmp(detail, "note-discarded")) return "已放弃剩余音频。";
+    if (!strcmp(detail, "note-empty-segment")) return "部分片段未识别，请核对。";
     if (!strcmp(detail, "note-space")) return "速记空间不足，请处理已有草稿。";
     if (!strcmp(detail, "out-of-memory")) return "设备内存不足";
     if (!strcmp(detail, "recording-error")) return "请重新录音。";
@@ -4654,7 +5087,7 @@ void board_screen_status(const char *status, const char *detail)
                 show_toast("刷新失败", "请先绑定工作站", WARN_SOFT);
             }
         } else {
-            if (pending_view == VIEW_SESSIONS || pending_view == VIEW_HISTORY) {
+            if (pending_view != VIEW_NONE && pending_matches_view()) {
                 workstation_reachable = detail && !strcmp(detail, "ok");
                 if (workstation_reachable) workstation_bound = true;
             }
@@ -4685,10 +5118,13 @@ void board_screen_status(const char *status, const char *detail)
         voice_refresh_pending = shell_page == SHELL_STUDIO_VOICE;
     } else if (!strcmp(status, "note-recording")) {
         note_buffering = note_buffer_full = false;
+        note_progress = (note_progress_t){0};
         studio_note_recording = note_begin(&notes);
         reset_note_controls();
     } else if (!strcmp(status, "note-buffering") || !strcmp(status, "note-resumed")) {
         note_buffering = !strcmp(status, "note-buffering");
+    } else if (!strcmp(status, "note-pending")) {
+        if (studio_voice_button) show_toast("待补传", voice_error_message(detail), WARN_SOFT);
     } else if (!strcmp(status, "note-finalizing")) {
         note_buffer_full = detail && !strcmp(detail, "note-buffer-full");
         studio_note_recording = false;
@@ -4696,6 +5132,7 @@ void board_screen_status(const char *status, const char *detail)
     } else if (!strcmp(status, "note-complete") || !strcmp(status, "note-interrupted")) {
         studio_note_recording = studio_note_finalizing = false;
         note_buffering = note_buffer_full = false;
+        note_progress = (note_progress_t){0};
         const bool empty = !note_current(&notes)->length;
         note_finish(&notes, !strcmp(status, "note-interrupted"));
         reset_note_controls();
@@ -4722,7 +5159,8 @@ void board_screen_status(const char *status, const char *detail)
         lv_label_set_text(draft_label, detail ? detail : "");
         lv_obj_scroll_to_y(draft_view, 0, LV_ANIM_OFF);
         dismiss_toast();
-        if (turn_access == SESSION_RECHECK && !strcmp(displayed_turn, "busy")) set_turn_status("被占用", WARN);
+        if (turn_access == SESSION_RECHECK && session_occupied(displayed_turn))
+            set_turn_status(turn_label(displayed_turn), phase_color(displayed_turn));
         else set_turn_status("确认草稿", DIM);
         voice_presented_us = 0;
         voice_refresh_pending = shell_page == SHELL_AGENT;
@@ -4870,6 +5308,16 @@ void board_screen_status(const char *status, const char *detail)
         reset_voice_controls();
         set_turn_status("就绪", GOOD);
     } else if (!strcmp(status, "link-timeout")) {
+#if CONFIG_MAGEAI_YIXING_Y2
+        if (pending_view != VIEW_NONE) {
+            if (!pending_matches_view()) {
+                clear_pending_view();
+                lvgl_port_unlock();
+                return;
+            }
+            finish_page_read(false, NULL);
+        }
+#endif
         close_approval_confirmation(NULL);
         reading_id[0] = 0;
         history_waiting = false;
@@ -4923,6 +5371,10 @@ void board_screen_record(const cJSON *record)
         }
     } else if (pending_view == VIEW_HISTORY && !strcmp(kind, "turn")) {
         strlcpy(pending_turn, field(record, "state"), sizeof(pending_turn));
+        strlcpy(pending_phase, session_phase(pending_turn, field(record, "phase")), sizeof(pending_phase));
+#if CONFIG_MAGEAI_YIXING_Y2
+        observe_page_snapshot(&pending_observation, record);
+#endif
         strlcpy(pending_turn_id, session_stop_target(pending_turn, field(record, "turnId")), sizeof(pending_turn_id));
         strlcpy(pending_reason, field(record, "reason"), sizeof(pending_reason));
     } else if (pending_view == VIEW_HISTORY && !strcmp(kind, "session-meta")) {

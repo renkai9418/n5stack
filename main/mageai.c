@@ -17,6 +17,9 @@
 
 #if CONFIG_MAGEAI_YIXING_Y2
 #include "driver/gpio.h"
+#include "driver/usb_serial_jtag.h"
+#include "esp_sleep.h"
+#include "yixing_y2_power.h"
 #endif
 
 #if CONFIG_MAGEAI_DISPLAY_BOARD
@@ -84,7 +87,8 @@ static bool discard_studio_transcript;
 static bool note_active;
 static char note_error[48];
 static note_buffer_t note_buffer;
-static unsigned next_note_job;
+static unsigned next_note_job, next_note_draft;
+static void control_note(unsigned id, bool discard);
 static struct {
     unsigned in_flight;
     unsigned failures;
@@ -92,6 +96,10 @@ static struct {
     int64_t drain_until_us;
     bool buffering;
     bool aborting;
+    bool resume_on_connect;
+    char pause_reason[48];
+    unsigned bytes;
+    note_progress_t progress, reported;
 } note_upload;
 static int64_t studio_record_released;
 static cJSON *studio_metrics;
@@ -223,6 +231,105 @@ static void status(const char *name, const char *detail)
 #endif
 }
 
+#if CONFIG_MAGEAI_YIXING_Y2
+static uint32_t boot_id;
+static y2_activity_t foreground;
+static bool idle_pm_enabled;
+static atomic_bool power_key_wakeup, power_latched;
+static atomic_uint power_key_ms, power_key_at_ms;
+
+#if CONFIG_PM_ENABLE && CONFIG_FREERTOS_USE_TICKLESS_IDLE && CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION
+// On S3 the GPIO reset workaround selects PM_SLP_DISABLE_GPIO. Keep the
+// latch, key pull-up, inactive display controls and the touch/P4 bus stable
+// across automatic light sleep. Do not change the policy for unrelated pins.
+static bool y2_prepare_sleep_pins(void)
+{
+    static const gpio_num_t pins[] = {
+        GPIO_NUM_18, GPIO_NUM_21, BOARD_Y2_BACKLIGHT_PIN, BOARD_Y2_SHARED_RESET_PIN,
+        BOARD_Y2_LCD_CS_PIN, BOARD_Y2_SDA_PIN, BOARD_Y2_SCL_PIN,
+    };
+    for (unsigned i = 0; i < sizeof(pins) / sizeof(*pins); ++i) {
+        if (gpio_sleep_sel_dis(pins[i]) != ESP_OK) return false;
+    }
+    return true;
+}
+
+static void y2_start_power_management(void)
+{
+    y2_activity_init(&foreground, "y2-main");
+    y2_activity_set(&foreground, true);
+    if (!foreground.held || !y2_prepare_sleep_pins()) {
+        ESP_LOGW("y2-power", "Keeping automatic sleep off: board pins or CPU lock unavailable");
+        return;
+    }
+    const esp_pm_config_t config = {
+        .max_freq_mhz = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ, .min_freq_mhz = 40, .light_sleep_enable = true,
+    };
+    idle_pm_enabled = esp_pm_configure(&config) == ESP_OK;
+    if (!idle_pm_enabled) ESP_LOGW("y2-power", "Automatic idle sleep unavailable");
+}
+#else
+// UART-only development builds have no USB connection sleep guard.
+static void y2_start_power_management(void) {}
+#endif
+
+static void battery_fields(cJSON *frame, board_y2_battery_t battery)
+{
+    cJSON_AddNumberToObject(frame, "bootId", boot_id);
+    cJSON_AddNumberToObject(frame, "resetReason", esp_reset_reason());
+    cJSON_AddNumberToObject(frame, "batterySampleMs", battery.time_us / 1000);
+    cJSON_AddBoolToObject(frame, "batteryLow", battery.low);
+    cJSON_AddBoolToObject(frame, "usbHost", battery.usb_host);
+    cJSON_AddBoolToObject(frame, "batteryCalibrated", battery.calibrated);
+    cJSON_AddNumberToObject(frame, "p4Input", battery.signal.inputs < 0 ? -1 : (battery.signal.inputs >> 4) & 1);
+    cJSON_AddNumberToObject(frame, "p4Polarity", battery.signal.polarity < 0 ? -1 : (battery.signal.polarity >> 4) & 1);
+    cJSON_AddNumberToObject(frame, "p4Direction", battery.signal.direction < 0 ? -1 : (battery.signal.direction >> 4) & 1);
+    cJSON_AddNumberToObject(frame, "p4Consecutive", battery.signal.consecutive);
+    cJSON_AddNumberToObject(frame, "p4Errors", battery.signal.errors);
+    if (battery.signal.confirmed_us >= 0)
+        cJSON_AddNumberToObject(frame, "p4ConfirmedMs", battery.signal.confirmed_us / 1000);
+    const int battery_percent = battery.estimate.percent;
+    if (battery_percent >= 0) cJSON_AddNumberToObject(frame, "batteryPercent", battery_percent);
+    if (battery.millivolts >= 0) cJSON_AddNumberToObject(frame, "batteryMillivolts", battery.millivolts);
+    if (battery.estimate.held) cJSON_AddBoolToObject(frame, "batteryPercentHeld", true);
+    if (battery.power != Y2_POWER_UNKNOWN && battery.power != Y2_POWER_UNCONFIRMED)
+        cJSON_AddBoolToObject(frame, "charging", battery.power == Y2_CHARGING);
+    cJSON_AddStringToObject(frame, "batteryPowerState", battery.power == Y2_CHARGING ? "charging" :
+        battery.power == Y2_USB_IDLE ? "usb-idle" : battery.power == Y2_ON_BATTERY ? "battery" : "unknown");
+    cJSON_AddStringToObject(frame, "batteryEstimateState", battery.estimate.held ? "held" :
+        battery_percent < 0 ? "unavailable" : "valid");
+    if (battery.estimate.reason) cJSON_AddStringToObject(frame, "batteryHoldReason", battery.estimate.reason);
+    if (battery.raw >= 0) cJSON_AddNumberToObject(frame, "batteryAdcRaw", battery.raw);
+    if (battery.filtered >= 0) cJSON_AddNumberToObject(frame, "batteryAdcFiltered", battery.filtered);
+    if (battery.estimate.history_percent >= 0) {
+        cJSON_AddNumberToObject(frame, "batteryHistoryPercent", battery.estimate.history_percent);
+        cJSON_AddNumberToObject(frame, "batteryHistoryAgeSeconds", battery.estimate.history_age_s);
+    }
+}
+
+// Drain incrementally to keep the command loop responsive even on slow serial links.
+static unsigned trace_next, trace_end;
+static void poll_battery_trace(void)
+{
+    if (!trace_next) return;
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+    if (!usb_serial_jtag_is_connected()) {
+        trace_next = 0;
+        return;
+    }
+#endif
+    board_y2_battery_t sample;
+    if (board_y2_battery_read(trace_next, &sample)) {
+        cJSON *frame = cJSON_CreateObject();
+        cJSON_AddStringToObject(frame, "type", "battery-sample");
+        cJSON_AddNumberToObject(frame, "sequence", trace_next);
+        battery_fields(frame, sample);
+        write_frame(frame);
+    }
+    if (++trace_next > trace_end) trace_next = 0;
+}
+#endif
+
 static void info(void)
 {
     esp_chip_info_t chip;
@@ -246,27 +353,19 @@ static void info(void)
 #endif
 #if CONFIG_MAGEAI_YIXING_Y2
     const board_y2_battery_t battery = board_y2_battery_snapshot();
-    const int battery_percent = battery.estimate.percent;
-    const int battery_mv = battery.millivolts;
-    if (battery.estimate.held) cJSON_AddBoolToObject(frame, "batteryPercentHeld", true);
-    if (battery.charging >= 0) cJSON_AddBoolToObject(frame, "charging", battery.charging > 0);
-    cJSON_AddStringToObject(frame, "batteryPowerState", battery.power == Y2_CHARGING ? "charging" :
-        battery.power == Y2_USB_IDLE ? "usb-idle" : battery.power == Y2_ON_BATTERY ? "battery" : "unknown");
-    cJSON_AddStringToObject(frame, "batteryEstimateState", battery.estimate.held ? "held" :
-        battery_percent < 0 ? "unavailable" : "valid");
-    if (battery.estimate.reason) cJSON_AddStringToObject(frame, "batteryHoldReason", battery.estimate.reason);
-    if (battery.raw >= 0) cJSON_AddNumberToObject(frame, "batteryAdcRaw", battery.raw);
-    if (battery.filtered >= 0) cJSON_AddNumberToObject(frame, "batteryAdcFiltered", battery.filtered);
-    if (battery.estimate.history_percent >= 0) {
-        cJSON_AddNumberToObject(frame, "batteryHistoryPercent", battery.estimate.history_percent);
-        cJSON_AddNumberToObject(frame, "batteryHistoryAgeSeconds", battery.estimate.history_age_s);
-    }
+    battery_fields(frame, battery);
+    cJSON_AddBoolToObject(frame, "idlePowerManagement", idle_pm_enabled);
+    cJSON_AddBoolToObject(frame, "foregroundLock", foreground.held);
+    cJSON_AddBoolToObject(frame, "powerKeyWake", atomic_load(&power_key_wakeup));
+    cJSON_AddBoolToObject(frame, "powerLatchRequested", atomic_load(&power_latched));
+    cJSON_AddNumberToObject(frame, "lastKeyPressMs", atomic_load(&power_key_ms));
+    cJSON_AddNumberToObject(frame, "lastKeyAtMs", atomic_load(&power_key_at_ms));
 #else
     const int battery_percent = board_battery_percent();
     const int battery_mv = board_battery_millivolts();
-#endif
     if (battery_percent >= 0) cJSON_AddNumberToObject(frame, "batteryPercent", battery_percent);
     if (battery_mv >= 0) cJSON_AddNumberToObject(frame, "batteryMillivolts", battery_mv);
+#endif
     cJSON_AddBoolToObject(frame, "screenTouch", screen_ready);
     if (screen_ready) {
         bool awake = false;
@@ -447,7 +546,11 @@ static void navigate(const char *id)
         strlcpy(deferred_wifi_session, action, sizeof(deferred_wifi_session));
     } else {
         last_poll = xTaskGetTickCount();
-        request_audio(action, NULL, NULL, 0, true, NULL);
+        if (!request_audio(action, NULL, NULL, 0, true, NULL)) {
+#if CONFIG_MAGEAI_YIXING_Y2
+            board_screen_schedule_page_sync();
+#endif
+        }
     }
 }
 
@@ -808,11 +911,11 @@ static void command(const char *line)
     }
     if (!strncmp(line, "studio-catalog ", 15)) {
         unsigned before = 0;
-        if (sscanf(line + 15, "%u", &before) != 1 || !board_studio_catalog(before)) status("studio-unavailable", NULL);
+        if (sscanf(line + 15, "%u", &before) != 1 || !board_studio_catalog(before, 0)) status("studio-unavailable", NULL);
         return;
     }
     if (!strncmp(line, "studio-app ", 11)) {
-        if (!board_studio_app(line + 11)) status("studio-unavailable", NULL);
+        if (!board_studio_app(line + 11, 0)) status("studio-unavailable", NULL);
         return;
     }
     if (!strcmp(line, "pair-begin")) {
@@ -826,6 +929,14 @@ static void command(const char *line)
     if (!strcmp(line, "pair-cancel")) {
         end_pairing();
         status("pair-cancelled", NULL);
+        return;
+    }
+#endif
+#if CONFIG_MAGEAI_YIXING_Y2
+    if (!strcmp(line, "battery-log")) {
+        trace_end = board_y2_battery_sequence();
+        if (trace_end) trace_next = trace_end > Y2_BATTERY_TRACE_SIZE ? trace_end - Y2_BATTERY_TRACE_SIZE + 1 : 1;
+        else status("battery-log-empty", NULL);
         return;
     }
 #endif
@@ -1048,11 +1159,17 @@ static void command(const char *line)
                 capture_active = note_active = true;
                 note_error[0] = 0;
                 memset(&note_upload, 0, sizeof(note_upload));
+                if (++next_note_draft == 0) ++next_note_draft;
+                note_upload.progress.draft = next_note_draft;
                 status("note-recording", NULL);
             } else {
                 status("recording-unavailable", esp_err_to_name(err));
             }
         }
+    } else if (!strncmp(line, "note-retry ", 11) || !strncmp(line, "note-discard-confirm ", 21)) {
+        const bool discard = line[5] == 'd';
+        const unsigned id = strtoul(line + (discard ? 21 : 11), NULL, 10);
+        control_note(id, discard);
     } else if (!strcmp(line, "note-stop")) {
         if (note_active && capture_active) {
             board_mic_end();
@@ -1424,7 +1541,7 @@ static void setup_board(void)
     i2c_master_bus_handle_t i2c;
     const i2c_master_bus_config_t config = {
 #if CONFIG_MAGEAI_YIXING_Y2
-        .i2c_port = I2C_NUM_0, .sda_io_num = GPIO_NUM_1, .scl_io_num = GPIO_NUM_2,
+        .i2c_port = I2C_NUM_0, .sda_io_num = BOARD_Y2_SDA_PIN, .scl_io_num = BOARD_Y2_SCL_PIN,
         .flags.enable_internal_pullup = 1,
 #else
         .i2c_port = I2C_NUM_0, .sda_io_num = 16, .scl_io_num = 15,
@@ -1691,7 +1808,9 @@ static void expire_request(void)
 {
     const uint32_t expired = waiting_for;
 #if CONFIG_MAGEAI_YIXING_Y2
-    if (!waiting_wifi) usb_ready = false;
+    // A missed USB snapshot is retryable while the previously verified
+    // host is still attached. Unplug and revocation clear readiness separately.
+    if (!waiting_wifi && !waiting_view) usb_ready = false;
 #endif
     char id[REQUEST_ID_CAPACITY];
     const bool sent = waiting_wifi_send && board_wifi_close_send(expired, id);
@@ -1763,14 +1882,12 @@ static void poll_wifi(void)
         return;
     }
 #if CONFIG_MAGEAI_YIXING_Y2
-    static int64_t sync_retry_us;
 #if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
     if (usb_ready && !usb_serial_jtag_is_connected()) usb_ready = false;
 #endif
     if (!board_screen_is_awake()) {
         // Wake-up selects the current page again. Still drain any in-flight response below.
         deferred_wifi_session[0] = '\0';
-        sync_retry_us = 0;
     }
 #endif
     // USB navigation can be deferred while a previous list/history request finishes too.
@@ -1779,12 +1896,17 @@ static void poll_wifi(void)
         strcpy(next, deferred_wifi_session);
         deferred_wifi_session[0] = '\0';
         last_poll = xTaskGetTickCount();
-        request_audio(next, NULL, NULL, 0, true, NULL);
+        if (!request_audio(next, NULL, NULL, 0, true, NULL)) {
+#if CONFIG_MAGEAI_YIXING_Y2
+            board_screen_schedule_page_sync();
+#endif
+        }
     }
     if (!board_wifi_configured() && !board_wifi_unpaired() &&
         board_screen_is_awake() && board_screen_agent_visible()) poll_receipt(xTaskGetTickCount());
+    // A retry already has a deadline. Do not bypass it with a faster turn poll.
     // USB-only boards also need fresh turn state after sending and stopping.
-    if (monitor_history && !board_wifi_configured() && !board_wifi_unpaired() && showing_history &&
+    if (!board_screen_page_retrying() && monitor_history && !board_wifi_configured() && !board_wifi_unpaired() && showing_history &&
         !waiting_for && !capture_active && !studio_transcript_pending && !pairing_active() &&
         board_screen_is_awake() && board_screen_agent_visible() &&
         xTaskGetTickCount() - last_poll >= pdMS_TO_TICKS(1500)) {
@@ -1835,20 +1957,13 @@ static void poll_wifi(void)
     if (!board_screen_is_awake()) return;
     const bool usb = usb_ready && !board_wifi_configured() && !board_wifi_unpaired();
     if ((online || usb) && !waiting_for && !capture_active && !studio_transcript_pending && !pairing_active()) {
-        const bool retry = sync_retry_us && esp_timer_get_time() >= sync_retry_us;
-        if (retry) {
-            sync_retry_us = 0;
-            board_screen_schedule_page_sync();
-        }
-        const char *action = board_screen_take_page_sync();
-        if (action && (usb || (online && board_wifi_configured()))) {
-            sync_retry_us = 0;
+        const char *action = board_screen_take_page_sync(usb || (online && board_wifi_configured()));
+        if (action) {
             if (request_audio(action, NULL, NULL, 0, true, NULL)) {
                 last_poll = now;
                 return;
             }
-            // Retry a full request queue once, reselecting the page instead of replaying a stale read.
-            if (!retry) sync_retry_us = esp_timer_get_time() + 1000000;
+            board_screen_page_sync_missed();
         }
     }
     if (!board_screen_agent_visible()) return;
@@ -1857,7 +1972,7 @@ static void poll_wifi(void)
     if (monitor_history && now - monitor_started >= pdMS_TO_TICKS(90000)) {
         monitor_history = false;
     }
-    if (online && board_wifi_configured() && showing_history && monitor_history &&
+    if (!board_screen_page_retrying() && online && board_wifi_configured() && showing_history && monitor_history &&
         !waiting_for && !capture_active && !pairing_active() &&
         now - last_poll >= pdMS_TO_TICKS(1500)) {
         last_poll = now;
@@ -1877,58 +1992,116 @@ static void poll_wifi(void)
 #endif
 }
 
-static void abort_note(const char *reason)
+static void report_note(void)
 {
-    strlcpy(note_error, reason, sizeof(note_error));
-    note_upload.aborting = true;
+    note_progress_t *p = &note_upload.progress;
+    p->pending = note_count(&note_buffer);
+    p->waiting_reply = p->paused && note_upload.in_flight;
+    p->failed = p->pending && (p->paused || note_upload.failures) ? 1 : 0;
+    if (memcmp(p, &note_upload.reported, sizeof(*p))) {
+        note_upload.reported = *p;
+        board_screen_note_progress(*p);
+    }
+}
+
+static void pause_note(const char *reason, bool recoverable)
+{
+    strlcpy(note_upload.pause_reason, reason, sizeof(note_upload.pause_reason));
+    note_upload.progress.paused = true;
+    note_upload.progress.can_retry = recoverable;
+    note_upload.resume_on_connect = recoverable && !board_wifi_online();
+    if (capture_active) {
+        board_mic_end();
+        status("note-finalizing", reason);
+    }
+    report_note();
+    status("note-pending", reason);
+}
+
+static void resume_note(void)
+{
+    note_upload.progress.paused = note_upload.progress.can_retry = false;
+    note_upload.pause_reason[0] = 0;
+    note_upload.resume_on_connect = false;
+    note_upload.failures = 0;
+    note_upload.retry_us = 0;
+    note_upload.drain_until_us = esp_timer_get_time() + NOTE_DRAIN_US;
+    report_note();
+    status("note-resumed", NULL);
+}
+
+// A delayed tap from an older draft must not discard a new recording.
+// Explicit discard releases only untranscribed audio, never the existing text.
+static void control_note(unsigned id, bool discard)
+{
+    if (!note_active || capture_active || !id || id != note_upload.progress.draft ||
+        !note_upload.progress.paused || note_upload.aborting) return;
+    if (!discard) {
+        if (!note_upload.progress.can_retry || note_upload.in_flight) return;
+        if (!board_studio_voice_configured()) pause_note("device-unauthorized", false);
+        else if (!board_wifi_online()) pause_note("wifi-offline", true);
+        else resume_note();
+        return;
+    }
     if (note_upload.in_flight) {
         atomic_store(&note_head(&note_buffer)->cancelled, true);
         note_upload.in_flight = 0;
     }
-    if (capture_active) {
-        board_mic_end();
-        status("note-finalizing", note_error);
-    }
+    note_upload.aborting = true;
+    strlcpy(note_error, "note-discarded", sizeof(note_error));
 }
 
-// A failed head must never be overtaken by a later segment. Only the main
-// loop pops slots and updates the draft. A late result cannot match a new job.
+// Only the FIFO head can update this draft. Retries get fresh job IDs; late
+// callbacks (including successful replies after discard) cannot append twice.
 static void note_result(const studio_result_t *result)
 {
     if (!note_active || !note_upload.in_flight || result->note_job != note_upload.in_flight) return;
     note_upload.in_flight = 0;
     const char *text = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(result->data, "transcript"));
     const char *error = result->error;
-    if (text) {
+    board_voice_stream_t *head = note_head(&note_buffer);
+    const cJSON *samples = cJSON_GetObjectItemCaseSensitive(result->data, "audioSamples");
+    if (samples && (!cJSON_IsNumber(samples) || !atomic_load(&head->finished) ||
+                    samples->valuedouble != head->encoded_samples)) {
+        pause_note("voice-response-interrupted", true);
+        return;
+    }
+    if (text && text[strspn(text, " \t\r\n")]) {
         if (!board_screen_note_append(text)) {
-            abort_note("note-space");
+            pause_note("note-space", false);
             return;
         }
+        note_upload.progress.converted++;
+        note_upload.bytes += strlen(text) + (note_upload.progress.converted > 1);
+    } else if (text) {
+        const char *kind = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(result->data, "speechResult"));
+        if (kind && !strcmp(kind, "silent")) note_upload.progress.silent++;
+        else note_upload.progress.empty++;
+    } else if (!strcmp(error, "recording-too-short") && atomic_load(&head->finished) &&
+               head->complete && !head->samples) {
+        // A stop exactly on the segment boundary can enqueue an empty tail.
     } else {
-        board_voice_stream_t *head = note_head(&note_buffer);
-        if (!strcmp(error, "recording-too-short") && atomic_load(&head->finished) &&
-            head->complete && head->samples < 4000) {
-            note_pop(&note_buffer);
-            return;
-        }
         const bool transient = !strcmp(error, "wifi-offline") || !strcmp(error, "voice-connect-failed") ||
             !strcmp(error, "cloud-audio-interrupted") || !strcmp(error, "voice-response-interrupted") ||
             !strcmp(error, "voice-busy") || !strcmp(error, "voice-service-unavailable") ||
-            !strcmp(error, "transcription-unavailable");
+            !strcmp(error, "transcription-unavailable") || !strcmp(error, "voice-unavailable") ||
+            !strcmp(error, "studio-unavailable");
         if (!transient) {
-            abort_note(error[0] ? error : "studio-unavailable");
+            pause_note(error[0] ? error : "studio-unavailable", strcmp(error, "device-unauthorized") &&
+                strcmp(error, "recording-error") && strcmp(error, "recording-too-short"));
             return;
         }
-        // The worker already retried briefly. Back off outside the worker so
-        // other Studio jobs can run. Unavailable Wi-Fi never consumes attempts.
         if (note_upload.failures < 4) ++note_upload.failures;
         note_upload.retry_us = esp_timer_get_time() + (500000LL << note_upload.failures);
+        report_note();
         return;
     }
     note_pop(&note_buffer);
+    if (note_upload.progress.paused) resume_note();
     note_upload.failures = 0;
     note_upload.retry_us = 0;
     if (!capture_active) note_upload.drain_until_us = esp_timer_get_time() + NOTE_DRAIN_US;
+    report_note();
 }
 
 static void poll_note(void)
@@ -1936,28 +2109,37 @@ static void poll_note(void)
     if (!note_active) return;
     const int64_t now = esp_timer_get_time();
     board_voice_stream_t *head = note_head(&note_buffer);
-    if (head && !capture_active && !note_upload.aborting && now >= note_upload.drain_until_us)
-        abort_note("note-timeout");
     if (note_upload.aborting) {
-        if (capture_active) return; // Wait for the producer to release its final stream.
+        if (capture_active) return;
         while (note_head(&note_buffer)) note_pop(&note_buffer);
         head = NULL;
     }
     if (!head && !capture_active) {
         note_active = false;
+        report_note();
+        if (!note_error[0] && note_upload.progress.empty) strlcpy(note_error, "note-empty-segment", sizeof(note_error));
         status(note_error[0] ? "note-interrupted" : "note-complete", note_error[0] ? note_error : NULL);
         return;
     }
-    // A release just after a boundary may create an empty tail. Do not
-    // wait for connectivity to discover that there is nothing to transcribe.
     if (head && !note_upload.in_flight && atomic_load(&head->finished) && head->complete && !head->samples) {
         note_pop(&note_buffer);
         return;
     }
     const bool online = board_wifi_online();
+    report_note();
+    if (note_upload.progress.paused) {
+        if (!capture_active && note_upload.resume_on_connect && online && !note_upload.in_flight &&
+            board_studio_voice_configured()) resume_note();
+        else return;
+    }
+    if (head && !capture_active && now >= note_upload.drain_until_us) {
+        // Do not cancel a valid late reply. It can still complete this exact job.
+        pause_note("note-timeout", true);
+        return;
+    }
     if (head && online && !note_upload.in_flight && now >= note_upload.retry_us) {
         if (!board_studio_voice_configured()) {
-            abort_note("device-unauthorized");
+            pause_note("device-unauthorized", false);
             return;
         }
         if (++next_note_job == 0) ++next_note_job;
@@ -2032,6 +2214,22 @@ static void speech_metrics(const studio_result_t *result, const char *type)
     cJSON *frame = cJSON_CreateObject();
     if (!frame) return;
     cJSON_AddStringToObject(frame, "type", type);
+    if (result->kind == STUDIO_NOTE && result->note_job == note_upload.in_flight) {
+        const note_progress_t *p = &note_upload.progress;
+        cJSON_AddNumberToObject(frame, "draft", p->draft);
+        cJSON_AddNumberToObject(frame, "segment", p->converted + p->empty + p->silent + 1);
+        cJSON_AddNumberToObject(frame, "job", result->note_job);
+        cJSON_AddNumberToObject(frame, "samples", result->samples);
+        cJSON_AddNumberToObject(frame, "encodedSamples", result->encoded_samples);
+        cJSON_AddNumberToObject(frame, "queuedSegments", note_count(&note_buffer));
+        cJSON_AddNumberToObject(frame, "emptyBefore", p->empty);
+        cJSON_AddNumberToObject(frame, "silentBefore", p->silent);
+        const cJSON *decoded = cJSON_GetObjectItemCaseSensitive(result->data, "audioSamples");
+        if (cJSON_IsNumber(decoded)) cJSON_AddNumberToObject(frame, "decodedSamples", decoded->valuedouble);
+        cJSON_AddNumberToObject(frame, "bytesBefore", note_upload.bytes);
+        const char *value = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(result->data, "transcript"));
+        if (value) cJSON_AddNumberToObject(frame, "segmentBytes", strlen(value));
+    }
     cJSON_AddNumberToObject(frame, "attempts", result->attempts);
     cJSON_AddNumberToObject(frame, "httpStatus", result->http_status);
     cJSON_AddNumberToObject(frame, "frames", result->frames);
@@ -2123,6 +2321,30 @@ static void y2_latch_power(bool enabled)
     ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_18, enabled));
     ESP_ERROR_CHECK(gpio_hold_dis(GPIO_NUM_18));
     ESP_ERROR_CHECK(gpio_hold_en(GPIO_NUM_18));
+    atomic_store(&power_latched, enabled);
+}
+
+static void y2_key_interrupt(void *task)
+{
+    // A held key is a level, not a stream of new presses. The key task
+    // re-arms the interrupt only after release.
+    gpio_intr_disable(GPIO_NUM_21);
+    BaseType_t wake = pdFALSE;
+    vTaskNotifyGiveFromISR((TaskHandle_t)task, &wake);
+    if (wake) portYIELD_FROM_ISR();
+}
+
+static bool y2_key_wakeup_init(void)
+{
+    const esp_err_t service = gpio_install_isr_service(0);
+    if (service != ESP_OK && service != ESP_ERR_INVALID_STATE) return false;
+    if (gpio_wakeup_enable(GPIO_NUM_21, GPIO_INTR_LOW_LEVEL) != ESP_OK) return false;
+    if (esp_sleep_enable_gpio_wakeup() == ESP_OK &&
+        gpio_isr_handler_add(GPIO_NUM_21, y2_key_interrupt, xTaskGetCurrentTaskHandle()) == ESP_OK) return true;
+    gpio_wakeup_disable(GPIO_NUM_21);
+    // Disabling wake-up restores the sleep selector in the IDF GPIO driver.
+    gpio_sleep_sel_dis(GPIO_NUM_21);
+    return false;
 }
 
 static void y2_power_key_task(void *arg)
@@ -2130,17 +2352,29 @@ static void y2_power_key_task(void *arg)
     (void)arg;
     const TickType_t poll = pdMS_TO_TICKS(25);
     const TickType_t hold = pdMS_TO_TICKS(2000);
+    const bool notify = y2_key_wakeup_init();
+    atomic_store(&power_key_wakeup, notify);
     bool powered = true;
     for (;;) {
         // A press already in progress at boot is the one that powered the board on.
         while (gpio_get_level(GPIO_NUM_21) == 0) vTaskDelay(poll);
-        while (gpio_get_level(GPIO_NUM_21) != 0) vTaskDelay(poll);
+        if (notify) {
+            ulTaskNotifyTake(pdTRUE, 0);
+            gpio_intr_enable(GPIO_NUM_21);
+            if (gpio_get_level(GPIO_NUM_21) != 0) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+            gpio_intr_disable(GPIO_NUM_21);
+            if (gpio_get_level(GPIO_NUM_21) != 0) continue;
+        } else {
+            while (gpio_get_level(GPIO_NUM_21) != 0) vTaskDelay(poll);
+        }
         const TickType_t start = xTaskGetTickCount();
         while (gpio_get_level(GPIO_NUM_21) == 0 && xTaskGetTickCount() - start < hold) {
             vTaskDelay(poll);
         }
         const TickType_t duration = xTaskGetTickCount() - start;
         if (duration < pdMS_TO_TICKS(50)) continue;
+        atomic_store(&power_key_ms, pdTICKS_TO_MS(duration));
+        atomic_store(&power_key_at_ms, (uint32_t)(esp_timer_get_time() / 1000));
         if (!powered) {
             y2_latch_power(true);
             powered = true;
@@ -2164,6 +2398,7 @@ void app_main(void)
     ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_18, 1));
     ESP_ERROR_CHECK(gpio_config(&power));
     y2_latch_power(true);
+    boot_id = esp_random();
 #endif
     setup_console();
 #if CONFIG_MAGEAI_DISPLAY_BOARD
@@ -2175,7 +2410,8 @@ void app_main(void)
         .pin_bit_mask = 1ULL << GPIO_NUM_21, .mode = GPIO_MODE_INPUT, .pull_up_en = GPIO_PULLUP_ENABLE,
     };
     ESP_ERROR_CHECK(gpio_config(&power_key));
-    if (xTaskCreate(y2_power_key_task, "y2-power-key", 2048, NULL, 5, NULL) != pdPASS) {
+    y2_start_power_management();
+    if (xTaskCreate(y2_power_key_task, "y2-power-key", 3072, NULL, 5, NULL) != pdPASS) {
         status("power-key-error", "Unable to start the Y2 power key task");
     }
 #endif
@@ -2188,6 +2424,9 @@ void app_main(void)
     bool overflow = false;
     for (;;) {
 #if CONFIG_MAGEAI_DISPLAY_BOARD
+#if CONFIG_MAGEAI_YIXING_Y2
+        poll_battery_trace();
+#endif
         poll_wifi();
         poll_studio();
         poll_note();
@@ -2252,7 +2491,27 @@ void app_main(void)
         int ch = getchar();
         if (ch == EOF) {
             clearerr(stdin);
+#if CONFIG_MAGEAI_YIXING_Y2
+            const bool usb = usb_serial_jtag_is_connected();
+            const bool busy = capture_active || studio_transcript_pending || waiting_for || note_upload.in_flight ||
+                pairing_active() || board_wifi_setup_active() || board_screen_app_import_session() ||
+#if CONFIG_MAGEAI_OTA_UPDATES
+                ota.state == OTA_CHECKING || ota.state == OTA_DOWNLOADING || ota.state == OTA_REBOOTING ||
+#endif
+                usb;
+            const bool idle = !busy && !board_screen_is_awake();
+            y2_activity_set(&foreground, !idle);
+            // Peek rather than consume: UI actions wake us immediately. USB
+            // line reads retain their original throughput when connected.
+            const TickType_t wait = usb ? 1 : pdMS_TO_TICKS(idle ? 80 : 8);
+            if (screen_commands) xQueuePeek(screen_commands, &screen_command, wait);
+            else vTaskDelay(wait);
+            if (idle && (board_screen_is_awake() || usb_serial_jtag_is_connected() ||
+                         (screen_commands && uxQueueMessagesWaiting(screen_commands))))
+                y2_activity_set(&foreground, true);
+#else
             vTaskDelay(1);
+#endif
             continue;
         }
         if (ch == '\n' || ch == '\r') {

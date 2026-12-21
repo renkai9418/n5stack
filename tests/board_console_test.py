@@ -28,6 +28,17 @@ class USBBridgeTest(unittest.TestCase):
         row, = usb_bridge.board_records({"turn": {"state": "busy", "reason": "other client"}})
         self.assertEqual(row["reason"], "other client")
 
+    def test_usb_snapshot_metadata_and_exact_target(self):
+        info = dict(phase="external-running", refreshPending=True, retryAfterMs=2000, stale=True, revision=6)
+        a, s = usb_bridge.board_records({"agents": [dict(id="codex", name="Codex", quota={"windows": []}, **info)],
+            "sessions": [dict(id=self.session, title="Title", project="QA", state="busy", **info)]})
+        self.assertTrue(a["stale"])
+        self.assertEqual((s["phase"], s["retryAfterMs"], s["revision"]), ("external-running", 2000, 6))
+        row, = usb_bridge.board_records({"turn": dict(state="waiting-for-input", phase="confirming",
+            turnId="x" * 512, reason="中" * 1000, refreshPending=True)})
+        self.assertEqual((row["turnId"], row["phase"]), ("x" * 512, "confirming"))
+        self.assertLessEqual(len(usb_bridge.encode_frame(0xFFFFFFFF, "data", data=row)), 2048)
+
     def test_message_line_budget(self):
         for text in ("中" * 640, "🙂" * 800, '\n"\\' * 400, "\x01" * 500, "a" * 641):
             with self.subTest(prefix=text[:1]):

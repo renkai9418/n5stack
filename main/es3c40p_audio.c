@@ -198,8 +198,8 @@ static esp_err_t record_opus(board_voice_stream_t *stream, size_t limit)
         int16_t pcm[BOARD_AUDIO_RATE * BOARD_OPUS_FRAME_MS / 1000];
         size_t used = 0;
         unsigned packet = 0;
-        while (used < limit && !atomic_load(&released) &&
-               !atomic_load(&stream->cancelled)) {
+        const bool note = limit == NOTE_SEGMENT_BYTES;
+        while (!atomic_load(&stream->cancelled)) {
             size_t frame_bytes = 0;
             while (frame_bytes < sizeof(pcm) && used < limit &&
                    !atomic_load(&released) && !atomic_load(&stream->cancelled)) {
@@ -210,7 +210,9 @@ static esp_err_t record_opus(board_voice_stream_t *stream, size_t limit)
                 frame_bytes += bytes;
                 used += bytes;
             }
-            if (result != ESP_OK || !frame_bytes || atomic_load(&stream->cancelled)) break;
+            if (result != ESP_OK || atomic_load(&stream->cancelled)) break;
+            if (!frame_bytes && (!note || packet * BOARD_OPUS_FRAME_SAMPLES >=
+                board_note_encoded_samples(used / sizeof(int16_t)))) break;
             if (packet >= BOARD_OPUS_MAX_PACKETS) {
                 result = ESP_ERR_INVALID_SIZE;
                 break;
@@ -229,6 +231,7 @@ static esp_err_t record_opus(board_voice_stream_t *stream, size_t limit)
             atomic_store(&stream->published, ++packet);
         }
         stream->samples = used / sizeof(int16_t);
+        stream->encoded_samples = note ? board_note_encoded_samples(stream->samples) : stream->samples;
     }
     esp_opus_enc_close(encoder);
     return result;

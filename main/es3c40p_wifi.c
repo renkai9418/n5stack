@@ -1,4 +1,8 @@
+#include "yixing_y2_power.h"
 #include "es3c40p_wifi.h"
+#if CONFIG_MAGEAI_YIXING_Y2
+#include "es3c40p.h"
+#endif
 #include "agent_link_session.h"
 #include "agent_link_choice.h"
 #include "es3c40p_portal.h"
@@ -428,10 +432,8 @@ static cJSON *history(const char *session, wifi_result_t *result)
         return NULL;
     }
     if (!snapshot && session_denied(result->error)) session_context.session[0] = 0;
-    if (snapshot && board_relay_configured()) {
-        atomic_store(&relay_message_expansion, cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(snapshot, "messageExpansion")));
-    }
     if (snapshot) {
+        atomic_store(&relay_message_expansion, cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(snapshot, "messageExpansion")));
         atomic_store(&workstation_history_browse, cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(snapshot, "historyBrowse")));
     }
     const char *state = field(cJSON_GetObjectItemCaseSensitive(snapshot, "turn"), "state");
@@ -667,7 +669,7 @@ static cJSON *process_job(const wifi_job_t *job, wifi_result_t *result)
         }
         // The full history does not include serverTime. It must never replace
         // the compact snapshot used to authorize session operations.
-        if (board_relay_configured()) {
+        if (atomic_load(&relay_message_expansion)) {
             if (!valid_history_key(job->text, 127)) {
                 strlcpy(result->error, "Invalid message ID", sizeof(result->error));
                 return NULL;
@@ -706,7 +708,10 @@ static cJSON *process_job(const wifi_job_t *job, wifi_result_t *result)
 static void network_task(void *arg)
 {
     (void)arg;
-    TickType_t retry_at = xTaskGetTickCount() - pdMS_TO_TICKS(2000);
+    y2_activity_t network = {0};
+    y2_activity_init(&network, "y2-relay");
+    TickType_t retry_interval = pdMS_TO_TICKS(2000);
+    TickType_t retry_at = xTaskGetTickCount() - retry_interval;
     for (;;) {
 #if CONFIG_MAGEAI_OTA_UPDATES
         mageai_ota_process();
@@ -718,7 +723,14 @@ static void network_task(void *arg)
         }
         TickType_t now = xTaskGetTickCount();
         bool allow_connect = atomic_load(&portal_active) ? atomic_load(&portal_trial) : atomic_load(&have_network);
-        if (allow_connect && now - retry_at >= pdMS_TO_TICKS(2000) && atomic_exchange(&reconnect, false)) {
+#if CONFIG_MAGEAI_YIXING_Y2
+        const bool backoff = !board_screen_is_awake() && !atomic_load(&portal_active) && !board_wifi_online();
+        if (!backoff || !allow_connect) retry_interval = pdMS_TO_TICKS(2000);
+#endif
+        if (allow_connect && now - retry_at >= retry_interval && atomic_exchange(&reconnect, false)) {
+#if CONFIG_MAGEAI_YIXING_Y2
+            if (backoff && retry_interval < pdMS_TO_TICKS(32000)) retry_interval *= 2;
+#endif
             retry_at = now;
             if (esp_wifi_connect() != ESP_OK) {
                 atomic_store(&reconnect, true);
@@ -738,7 +750,9 @@ static void network_task(void *arg)
             wifi_result_t result = {.seq = job->seq};
             strcpy(result.action, job->action);
             strcpy(result.session, job->session);
+            y2_activity_set(&network, true);
             result.data = process_job(job, &result);
+            y2_activity_set(&network, false);
             if (!strcmp(result.error, WIFI_WORKSTATION_UNPAIRED)) {
                 // A successful re-pair restarts the board. Keep Wi-Fi and Studio settings.
                 memset(&session_context, 0, sizeof(session_context));

@@ -207,9 +207,28 @@ def message_record(message):
     return record
 
 
+def snapshot_record(row, source):
+    # Keep required fields (including the exact stop target) even if an
+    # older or oversized response leaves little room in the UART frame.
+    for key in ("phase", "refreshPending", "retryAfterMs", "stale", "revision", "updatedAt", "reason"):
+        if key in row or key not in source:
+            continue
+        value = source[key]
+        candidate = {**row, key: value[:160] if isinstance(value, str) else value}
+        if len(encode_frame(0xFFFFFFFF, "data", data=candidate)) <= BOARD_LINE_BYTES:
+            row = candidate
+    return row
+
+
 def board_records(result):
+    for agent in result.get("agents", []):
+        row = {"kind": "agent", "id": agent.get("id", ""), "name": agent.get("name", ""),
+               "quota": agent.get("quota")}
+        if len(encode_frame(0xFFFFFFFF, "data", data=row)) > BOARD_LINE_BYTES:
+            row["quota"] = None
+        yield snapshot_record(row, agent)
     for session in result.get("sessions", []):
-        yield {
+        row = {
             "kind": "session",
             "id": session["id"],
             "title": session["title"],
@@ -217,12 +236,15 @@ def board_records(result):
             "agent": session.get("agent", ""),
             "state": session.get("state", "unknown"),
         }
+        yield snapshot_record(row, session)
     if "turn" in result:
         turn = result["turn"]
-        record = {"kind": "turn", "state": turn["state"], "reason": (turn.get("reason") or "")[:160]}
+        record = {"kind": "turn", "state": turn["state"]}
         target = stop_target(turn)
         if target and len(encode_frame(0xFFFFFFFF, "data", data={**record, "turnId": target})) <= BOARD_LINE_BYTES:
             record["turnId"] = target
+        record = snapshot_record(record, turn)
+        record["reason"] = record.get("reason") or ""
         yield record
     for message in result.get("messages", [])[-12:]:
         yield message_record(message)

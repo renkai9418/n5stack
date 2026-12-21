@@ -1,11 +1,12 @@
 #pragma once
 
 #include "cJSON.h"
+#include "chat_markdown.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <string.h>
 
-#define MESSAGE_PAGE_BYTES 1200
+#define MESSAGE_PAGE_BYTES CHAT_MARKDOWN_PAGE_BYTES
 
 static inline const char *message_field(const cJSON *item, const char *key)
 {

@@ -7,11 +7,31 @@ typedef enum {
     Y2_POWER_UNKNOWN = -1,
     Y2_ON_BATTERY,
     Y2_CHARGING,
-    Y2_USB_IDLE
+    Y2_USB_IDLE,
+    Y2_POWER_UNCONFIRMED
 } y2_power_state_t;
 
 int y2_filter_battery_adc(int raw);
-y2_power_state_t y2_power_state(int charging, int millivolts);
+y2_power_state_t y2_power_state(int charging, int millivolts, bool usb_host);
+
+typedef struct {
+    int inputs, polarity, direction; // Raw registers, -1 on read error.
+    int candidate, charging;
+    unsigned consecutive, errors;
+    int64_t last_us, confirmed_us;
+} y2_charge_signal_t;
+
+#define Y2_CHARGE_INIT { .inputs = -1, .polarity = -1, .direction = -1, .candidate = -1, \
+    .charging = -1, .last_us = -1, .confirmed_us = -1 }
+void y2_charge_sample(y2_charge_signal_t *signal, int inputs, int polarity, int direction, int64_t now_us);
+
+typedef struct {
+    bool active;
+    unsigned count;
+    int64_t last_us;
+} y2_low_alarm_t;
+
+bool y2_low_voltage(y2_low_alarm_t *alarm, int level, int64_t now_us);
 
 // History is scoped to this boot. Only accepted measurements refresh its age.
 typedef struct {
@@ -19,8 +39,8 @@ typedef struct {
     int last_percent;
     int64_t last_us, settle_until_us, drop_since_us;
     int highest_during_drop;
-    unsigned charge_valid_samples, charge_rise_samples, full_samples;
-    bool can_confirm_full, settling_from_full, need_baseline;
+    unsigned full_samples;
+    bool can_confirm_full, need_baseline;
     int check_low, check_high;
     unsigned check_count;
     int64_t check_us;

@@ -5,6 +5,8 @@
 #include "esp_log.h"
 #if CONFIG_MAGEAI_YIXING_Y2
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
+#include "driver/usb_serial_jtag.h"
 #include "freertos/FreeRTOS.h"
 #endif
 
@@ -28,16 +30,43 @@ static adc_cali_handle_t calibration;
 // The UI is the sole producer. Keep ADC, charging signal and estimate from one tick together.
 static portMUX_TYPE snapshot_lock = portMUX_INITIALIZER_UNLOCKED;
 static board_y2_battery_t snapshot = {
-    .raw = -1, .filtered = -1, .millivolts = -1, .charging = -1, .power = Y2_POWER_UNKNOWN,
+    .raw = -1, .filtered = -1, .millivolts = -1, .signal = Y2_CHARGE_INIT, .power = Y2_POWER_UNKNOWN,
     .estimate = {.percent = -1, .history_percent = -1, .history_age_s = -1, .reason = "startup"},
 };
 static y2_estimator_t estimator = Y2_ESTIMATOR_INIT;
+static y2_low_alarm_t alarm_state;
+static board_y2_battery_t *trace;
+static unsigned sequence;
+
+unsigned board_y2_battery_sequence(void)
+{
+    portENTER_CRITICAL(&snapshot_lock);
+    const unsigned latest = sequence;
+    portEXIT_CRITICAL(&snapshot_lock);
+    return latest;
+}
+
+bool board_y2_battery_read(unsigned index, board_y2_battery_t *sample)
+{
+    portENTER_CRITICAL(&snapshot_lock);
+    const bool found = trace && index && sequence - index < Y2_BATTERY_TRACE_SIZE;
+    if (found) *sample = trace[index % Y2_BATTERY_TRACE_SIZE];
+    portEXIT_CRITICAL(&snapshot_lock);
+    return found;
+}
 
 board_y2_battery_t board_y2_battery_snapshot(void)
 {
     portENTER_CRITICAL(&snapshot_lock);
-    const board_y2_battery_t sample = snapshot;
+    board_y2_battery_t sample = snapshot;
     portEXIT_CRITICAL(&snapshot_lock);
+    if (sample.time_us && esp_timer_get_time() - sample.time_us > 2500000LL) {
+        sample.power = Y2_POWER_UNKNOWN;
+        sample.signal.charging = -1;
+        sample.estimate.percent = -1;
+        sample.estimate.held = false;
+        sample.estimate.reason = "stale";
+    }
     return sample;
 }
 #else
@@ -46,6 +75,9 @@ static atomic_int battery_mv = -1;
 
 void board_battery_init(void)
 {
+#if CONFIG_MAGEAI_YIXING_Y2
+    trace = heap_caps_calloc(Y2_BATTERY_TRACE_SIZE, sizeof(*trace), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#endif
     const adc_oneshot_unit_init_cfg_t unit = {.unit_id = BATTERY_UNIT};
     const adc_oneshot_chan_cfg_t channel = {.atten = ADC_ATTEN_DB_12, .bitwidth = ADC_BITWIDTH_12};
     const adc_cali_curve_fitting_config_t curve = {
@@ -58,7 +90,7 @@ void board_battery_init(void)
         error = adc_cali_create_scheme_curve_fitting(&curve, &calibration);
 #if CONFIG_MAGEAI_YIXING_Y2
         if (error != ESP_OK) {
-            ESP_LOGW("board-battery", "ADC calibration unavailable (%s), using linear estimate", esp_err_to_name(error));
+            ESP_LOGW("board-battery", "ADC calibration unavailable (%s), suppressing voltage estimate", esp_err_to_name(error));
             calibration = NULL;
             return;
         }
@@ -117,32 +149,37 @@ int board_battery_sample(void)
 {
     int millivolts = -1;
 #if CONFIG_MAGEAI_YIXING_Y2
-    board_y2_charging_sample();
+    const y2_charge_signal_t signal = board_y2_charging_sample();
+    const int64_t now = esp_timer_get_time();
+    static int64_t last_sample;
+    if (now - last_sample > 2500000LL) y2_filter_battery_adc(-1);
+    last_sample = now;
     int raw;
     const bool valid = adc && adc_oneshot_read(adc, BATTERY_CHANNEL, &raw) == ESP_OK;
     const int filtered = y2_filter_battery_adc(valid ? raw : -1);
-    if (filtered >= 0) {
-        int pin_mv;
-        if (!calibration || adc_cali_raw_to_voltage(calibration, filtered, &pin_mv) != ESP_OK) {
-            pin_mv = filtered * 3300 / 4095;
-        }
+    int pin_mv;
+    const bool calibrated = filtered >= 0 && calibration && adc_cali_raw_to_voltage(calibration, filtered, &pin_mv) == ESP_OK;
+    if (calibrated) {
         const int measured = 2 * pin_mv + BATTERY_OFFSET_MV;
         if (measured >= 2500) millivolts = measured;
     }
-    const int charging = board_y2_charging_state();
-    const y2_power_state_t power = y2_power_state(charging, millivolts);
-    const bool invalid_voltage = millivolts > BATTERY_ESTIMATE_MAX_MV || (charging == 1 && millivolts < 3400);
-    const int level = invalid_voltage ? -1 : estimate_percent(millivolts);
+    const bool host = usb_serial_jtag_is_connected();
+    const y2_power_state_t power = y2_power_state(signal.charging, millivolts, host);
+    const int level = millivolts > BATTERY_ESTIMATE_MAX_MV ? -1 : estimate_percent(millivolts);
     board_y2_battery_t sample = {
-        .raw = valid ? raw : -1, .filtered = filtered, .millivolts = millivolts, .charging = charging,
-        .power = power, .estimate = y2_update_battery_estimate(&estimator, level, power, esp_timer_get_time()),
+        .raw = valid ? raw : -1, .filtered = filtered, .millivolts = millivolts,
+        .time_us = now, .signal = signal, .usb_host = host, .calibrated = calibrated,
+        .low = y2_low_voltage(&alarm_state, level, now),
+        .power = power, .estimate = y2_update_battery_estimate(&estimator, level, power, now),
     };
     if (!valid) sample.estimate.reason = "adc-error";
     else if (filtered < 0) sample.estimate.reason = "adc-warmup";
-    else if (charging < 0) sample.estimate.reason = "charge-signal";
+    else if (!calibrated) sample.estimate.reason = "adc-calibration";
+    else if (signal.charging < 0) sample.estimate.reason = "charge-signal";
     else if (power == Y2_POWER_UNKNOWN) sample.estimate.reason = "voltage-range";
     portENTER_CRITICAL(&snapshot_lock);
     snapshot = sample;
+    if (trace) trace[(++sequence) % Y2_BATTERY_TRACE_SIZE] = sample;
     portEXIT_CRITICAL(&snapshot_lock);
 #else
     if (adc) {

@@ -6,6 +6,16 @@
 
 static void test_access(void)
 {
+    assert(!strcmp(session_phase("busy", "external-running"), "external-running"));
+    assert(session_occupied(session_phase("busy", "occupied")));
+    assert(!strcmp(session_phase("waiting-for-input", "confirming"), "confirming"));
+    assert(!strcmp(session_phase("waiting-on-workstation", "verifying"), "verifying"));
+    assert(!strcmp(session_phase("waiting-for-input", NULL), "waiting-for-input"));
+    assert(!strcmp(session_phase("read-only", "running"), "read-only"));
+    assert(!strcmp(session_phase("busy", "confirming"), "busy"));
+    assert(!strcmp(session_phase("running", "verifying"), "running"));
+    assert(!session_stop_target("busy", "external")[0]);
+    assert(!strcmp(session_stop_target("waiting-for-input", "original"), "original"));
     assert(session_access("busy") == SESSION_RECHECK);
     assert(session_access("unknown") == SESSION_RECHECK);
     assert(session_access(NULL) == SESSION_RECHECK);

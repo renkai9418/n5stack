@@ -6,7 +6,7 @@
 #define BOOT_SETTLE_US 20000000LL
 #define UNPLUG_SETTLE_US 30000000LL
 #define CONFIRM_DROP_US 30000000LL
-#define CHARGE_RISE_SAMPLES 30
+#define P4_MASK (1 << 4)
 #define HISTORY_TTL_US 60000000LL
 #define LARGE_CHANGE 15
 #define CHECK_SAMPLES 10
@@ -37,20 +37,66 @@ int y2_filter_battery_adc(int raw)
     return (sum - low - high) / (SAMPLE_COUNT - 2);
 }
 
-y2_power_state_t y2_power_state(int charging, int millivolts)
+void y2_charge_sample(y2_charge_signal_t *s, int inputs, int polarity, int direction, int64_t now_us)
+{
+    const bool read_ok = inputs >= 0 && polarity >= 0 && direction >= 0;
+    const bool valid = read_ok && (direction & P4_MASK);
+    const int current = valid ? (((inputs ^ polarity) & P4_MASK) == 0) : -1;
+    const int64_t elapsed = now_us - s->last_us;
+    // Only an input with the same physical level and configuration on two
+    // successive ticks is usable. Never latch a previous result through chatter.
+    if (!read_ok) s->errors++;
+    if (!valid || current != s->candidate || ((polarity ^ s->polarity) & P4_MASK) ||
+        s->last_us < 0 || elapsed < 0 || elapsed > CHECK_MAX_INTERVAL_US) {
+        s->consecutive = valid ? 1 : 0;
+        s->charging = -1;
+    } else if (elapsed < CHECK_MIN_INTERVAL_US) {
+        return;
+    } else {
+        if (s->consecutive < 65535) s->consecutive++;
+        s->charging = current;
+        s->confirmed_us = now_us;
+    }
+    s->inputs = inputs;
+    s->polarity = polarity;
+    s->direction = direction;
+    s->candidate = current;
+    s->last_us = now_us;
+}
+
+y2_power_state_t y2_power_state(int charging, int millivolts, bool usb_host)
 {
     if (charging < 0) return Y2_POWER_UNKNOWN;
-    if (charging) return Y2_CHARGING;
-    // On the supplier Y2 this ADC band was observed with USB attached
-    // (4415..4477 mV observed). Do not map it through the cell's SOC curve.
-    if (millivolts >= 4350 && millivolts <= 4550) return Y2_USB_IDLE;
-    if (millivolts < 0 || millivolts > 4200) return Y2_POWER_UNKNOWN;
+    // The supplier board measured 4415..4477 mV on external power. A USB host
+    // is positive evidence only: a wall charger need not enumerate.
+    const bool external = usb_host || (millivolts >= 4350 && millivolts <= 4550);
+    if (external) return charging ? Y2_CHARGING : Y2_USB_IDLE;
+    if (charging) return Y2_POWER_UNCONFIRMED;
+    if (millivolts < 2500 || millivolts > 4200) return Y2_POWER_UNKNOWN;
     return Y2_ON_BATTERY;
+}
+
+// Use the filtered instantaneous curve, never the 30 s smoothed percentage.
+// This is a UI warning with hysteresis, not an electrical cutoff.
+bool y2_low_voltage(y2_low_alarm_t *alarm, int level, int64_t now_us)
+{
+    const int64_t elapsed = now_us - alarm->last_us;
+    if (elapsed > CHECK_MAX_INTERVAL_US || elapsed < 0) alarm->count = 0;
+    if (level < 0 || (alarm->active ? level < 15 : level > 10)) {
+        alarm->count = 0;
+    } else if (alarm->count && elapsed < CHECK_MIN_INTERVAL_US) {
+        return alarm->active;
+    } else if (++alarm->count == 3) {
+        alarm->active = !alarm->active;
+        alarm->count = 0;
+    }
+    alarm->last_us = now_us;
+    return alarm->active;
 }
 
 static void reset_confirmation(y2_estimator_t *state)
 {
-    state->full_samples = state->charge_valid_samples = state->charge_rise_samples = 0;
+    state->full_samples = 0;
     state->check_count = 0;
     state->drop_since_us = -1;
 }
@@ -103,31 +149,24 @@ y2_estimate_t y2_update_battery_estimate(y2_estimator_t *state, int level, y2_po
 {
     const int last = state->last_percent;
     const bool fresh = history_fresh(state, now_us);
-    if (!fresh) {
-        state->need_baseline = true;
-        state->settling_from_full = false;
-    }
+    if (!fresh) state->need_baseline = true;
     if (power == Y2_POWER_UNKNOWN) {
         reset_confirmation(state);
         return pending(state, now_us, "power-unknown", state->previous == Y2_ON_BATTERY && !state->need_baseline);
     }
     if (power != state->previous) {
-        const bool leaving_usb = state->previous == Y2_CHARGING || state->previous == Y2_USB_IDLE;
-        state->settling_from_full = power == Y2_ON_BATTERY && state->previous == Y2_USB_IDLE &&
-            fresh && last == 100;
-        state->can_confirm_full = (power == Y2_ON_BATTERY && !state->settling_from_full) ||
-            (power == Y2_USB_IDLE && (state->previous == Y2_CHARGING || (fresh && last == 100)));
+        const bool leaving_usb = state->previous != Y2_POWER_UNKNOWN && state->previous != Y2_ON_BATTERY;
+        state->can_confirm_full = power == Y2_ON_BATTERY;
         state->settle_until_us = now_us + (leaving_usb ? UNPLUG_SETTLE_US : BOOT_SETTLE_US);
-        state->need_baseline = power != Y2_CHARGING || !fresh || last == 100;
+        state->need_baseline = true;
         reset_confirmation(state);
         state->previous = power;
     }
-    if (power == Y2_USB_IDLE) {
-        if (state->can_confirm_full && now_us >= state->settle_until_us && ++state->full_samples >= SAMPLE_COUNT) {
-            state->full_samples = SAMPLE_COUNT;
-            return accept(state, 100, now_us);
-        }
-        return pending(state, now_us, state->can_confirm_full ? "checking-full" : "usb-idle", !state->can_confirm_full);
+    // No calibrated state-of-charge curve under external power. An inactive
+    // charge line may also mean termination, unplug or an interrupted charger.
+    if (power != Y2_ON_BATTERY) {
+        if (power == Y2_POWER_UNCONFIRMED) return pending(state, now_us, "power-unconfirmed", true);
+        return pending(state, now_us, power == Y2_CHARGING ? "charging" : "usb-idle", false);
     }
     if (level < 0 || now_us < state->settle_until_us) {
         reset_confirmation(state);
@@ -135,31 +174,13 @@ y2_estimate_t y2_update_battery_estimate(y2_estimator_t *state, int level, y2_po
         return pending(state, now_us, level < 0 ? "voltage-range" : "settling", hold);
     }
 
-    if (power == Y2_CHARGING) {
-        if (level > 99) level = 99;
-        if (state->charge_valid_samples < SAMPLE_COUNT) ++state->charge_valid_samples;
-        if (state->charge_valid_samples < SAMPLE_COUNT) return pending(state, now_us, "checking-charge", false);
-    }
     // Expired history can trigger rechecking but never supplies the new percentage.
     if (state->need_baseline && last >= 0 && (state->check_count || abs(level - last) >= LARGE_CHANGE)) {
         if (!change_confirmed(state, level, now_us)) return pending(state, now_us, "checking-change", false);
-        state->settling_from_full = false;
     }
-
-    if (power == Y2_CHARGING) {
-        int displayed = state->need_baseline ? level : last;
-        if (level <= displayed) {
-            state->charge_rise_samples = 0;
-        } else if (++state->charge_rise_samples >= CHARGE_RISE_SAMPLES) {
-            displayed++;
-            state->charge_rise_samples = 0;
-        }
-        return accept(state, displayed, now_us);
-    }
-
-    // P4 also goes inactive when USB is unplugged. Require a full-voltage
-    // window after settling, and never promote a later discharge rebound.
-    int displayed = state->need_baseline && !state->settling_from_full ? -1 : last;
+    // Require a settled battery-only window. A later rebound cannot promote
+    // a discharging cell to full.
+    int displayed = state->need_baseline ? -1 : last;
     if (level < 99) state->can_confirm_full = false;
     if (level == 100 && state->can_confirm_full) {
         if (++state->full_samples == SAMPLE_COUNT) {
@@ -180,14 +201,7 @@ y2_estimate_t y2_update_battery_estimate(y2_estimator_t *state, int level, y2_po
     } else {
         if (level > state->highest_during_drop) state->highest_during_drop = level;
         if (now_us - state->drop_since_us >= CONFIRM_DROP_US) {
-            // Smooth small corrections after a full charge, but never mask a confirmed empty battery.
-            if (state->settling_from_full && state->highest_during_drop > 0 &&
-                state->highest_during_drop < displayed - 1) {
-                displayed--;
-            } else {
-                displayed = state->highest_during_drop;
-                state->settling_from_full = false;
-            }
+            displayed = state->highest_during_drop;
             state->drop_since_us = -1;
         }
     }

@@ -17,18 +17,27 @@
 #define BOARD_NAME "Yixing Y2"
 #define BOARD_SCREEN_WIDTH 240
 #define BOARD_SCREEN_HEIGHT 320
+#define BOARD_Y2_SDA_PIN GPIO_NUM_1
+#define BOARD_Y2_SCL_PIN GPIO_NUM_2
+#define BOARD_Y2_SHARED_RESET_PIN GPIO_NUM_7
+#define BOARD_Y2_LCD_CS_PIN GPIO_NUM_10
 #define BOARD_Y2_BACKLIGHT_PIN GPIO_NUM_12
 
 void board_y2_charging_init(i2c_master_bus_handle_t bus);
-void board_y2_charging_sample(void);
-int board_y2_charging_state(void);
+y2_charge_signal_t board_y2_charging_sample(void);
 typedef struct {
-    int raw, filtered, millivolts, charging;
+    int raw, filtered, millivolts;
+    bool calibrated, usb_host, low;
+    int64_t time_us;
+    y2_charge_signal_t signal;
     y2_power_state_t power;
     y2_estimate_t estimate;
 } board_y2_battery_t;
 
 board_y2_battery_t board_y2_battery_snapshot(void);
+#define Y2_BATTERY_TRACE_SIZE 90
+unsigned board_y2_battery_sequence(void);
+bool board_y2_battery_read(unsigned sequence, board_y2_battery_t *sample);
 #else
 #define BOARD_NAME "ES3C40P"
 #define BOARD_SCREEN_WIDTH 320
@@ -64,8 +73,12 @@ void board_screen_idle_status(bool *awake, uint16_t *seconds);
 bool board_screen_is_awake(void);
 bool board_screen_agent_visible(void);
 #if CONFIG_MAGEAI_YIXING_Y2
+bool board_screen_page_retrying(void);
 void board_screen_schedule_page_sync(void);
-const char *board_screen_take_page_sync(void);
+const char *board_screen_take_page_sync(bool host);
+void board_screen_page_sync_missed(void);
+#else
+static inline bool board_screen_page_retrying(void) { return false; }
 #endif
 void board_screen_load_preferences(void);
 bool board_screen_command(const char *command);
@@ -82,6 +95,7 @@ unsigned board_screen_app_import_session(void);
 void board_screen_app_import_link(unsigned session, const char *url);
 bool board_screen_app_import_preview(unsigned session, cJSON *app);
 bool board_screen_note_can_start(void);
+void board_screen_note_progress(note_progress_t progress);
 bool board_screen_note_append(const char *text);
 int64_t board_screen_benchmark(unsigned frames);
 esp_err_t board_screen_test(const char *mode);

@@ -17,7 +17,8 @@ typedef struct {
     int64_t received_us;
     unsigned frames;
     unsigned attempts;
-    unsigned note_job;
+    unsigned note_job, read_id;
+    unsigned samples, encoded_samples;
     int http_status;
 } studio_result_t;
 
@@ -27,7 +28,7 @@ bool board_studio_voice_configured(void);
 bool board_studio_transcribe(board_voice_stream_t *stream, bool standalone);
 bool board_studio_transcribe_note(board_voice_stream_t *stream, unsigned job_id);
 void board_studio_warm_voice(void);
-bool board_studio_catalog(unsigned before);
-bool board_studio_app(const char *slug);
+bool board_studio_catalog(unsigned before, unsigned read_id);
+bool board_studio_app(const char *slug, unsigned read_id);
 bool board_studio_clock(void);
 bool board_studio_take_result(studio_result_t *result);

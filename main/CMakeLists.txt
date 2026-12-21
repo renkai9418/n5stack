@@ -21,7 +21,7 @@ if(CONFIG_MAGEAI_OTA_UPDATES)
     list(APPEND sources "mageai_ota.c")
 endif()
 
-idf_component_register(SRCS ${sources} INCLUDE_DIRS "." REQUIRES ${dependencies} PRIV_REQUIRES esp_adc app_update
+idf_component_register(SRCS ${sources} INCLUDE_DIRS "." REQUIRES ${dependencies} PRIV_REQUIRES esp_adc esp_pm app_update
     ${app_import_page})
 
 if(CONFIG_MAGEAI_DISPLAY_BOARD)

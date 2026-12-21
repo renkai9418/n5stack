@@ -11,7 +11,8 @@
 typedef struct {
     char *text;
     size_t length;
-    unsigned page;
+    unsigned page, characters;
+    unsigned converted, empty, silent;
     bool interrupted;
 } note_draft_t;
 
@@ -49,6 +50,8 @@ static inline bool note_append(note_book_t *book, const char *text, void *(*allo
     if (draft->length) draft->text[draft->length++] = '\n';
     memcpy(draft->text + draft->length, text, length + 1);
     draft->length += length;
+    for (const unsigned char *p = (const unsigned char *)text; *p; ++p)
+        if ((*p & 0xc0) != 0x80 && *p != '\n' && *p != '\r') draft->characters++;
     return true;
 }
 

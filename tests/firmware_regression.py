@@ -20,12 +20,15 @@ def function(source, signature):
     return section(source, signature, "\n}") + "\n}\n"
 
 
-def build_lvgl(out):
+def build_lvgl(out, board_pool=False):
     src = ROOT / "managed_components/lvgl__lvgl"
     units = sorted((src / "src").rglob("*.c"))
     if not units:
         raise SystemExit("请先准备 ESP-IDF 项目依赖 managed_components/lvgl__lvgl。")
-    (out / "lv_conf.h").write_bytes((TESTS / "host/lv_conf.h").read_bytes())
+    config = (TESTS / "host/lv_conf.h").read_text()
+    if board_pool:
+        config = "#define N5_BOARD_POOL 1\n" + config
+    (out / "lv_conf.h").write_text(config)
 
     def compile_unit(item):
         index, unit = item
@@ -39,13 +42,64 @@ def build_lvgl(out):
     return out
 
 
+def reader_handlers(screen):
+    # Exercise the actual page builders, rendering functions and callbacks. The
+    # status bar is a placeholder and storage and network use host doubles.
+    return (
+        section(screen, 'LV_FONT_DECLARE(mageai_cjk_11);', '#define SCREEN_W')
+        + section(screen, 'enum {\n    PAPER =', '} shell_page_t;')+'} shell_page_t;\n'
+        + section(screen, 'static char visible_session_id[33];', 'static char unconfirmed_session_id')
+        + section(screen, '#define NOTE_PAGE_BYTES', 'static unsigned studio_next;')
+        + section(screen, 'static lv_obj_t *studio_voice_button;', 'static int64_t timer_end_us;')
+        + section(screen, 'static lv_obj_t *plain(', 'static void draw_qr(')
+        + section(screen, 'static lv_obj_t *column(', 'static void show_toast(')
+        + function(screen, 'static lv_obj_t *control(')
+        + function(screen, 'static lv_obj_t *header_back_button(')
+        + function(screen, 'static void shell_header(')
+        + function(screen, 'static lv_obj_t *shell_button(')
+        + function(screen, 'static size_t note_boundary(')
+        + function(screen, 'static void refresh_studio_voice(')
+        + function(screen, 'static void reset_note_controls(')
+        + function(screen, 'static void close_note_confirmation(void)\n{')
+        + function(screen, 'static void note_erase_draft(')
+        + function(screen, 'static void note_discard(')
+        + function(screen, 'static void note_more_toggle(')
+        + function(screen, 'static void note_draft_page(')
+        + function(screen, 'static const char *field(const cJSON *record, const char *name)\n{')
+        + function(screen, 'static void style_chat_span(')
+        + function(screen, 'static void extend_display_pool(')
+        + function(screen, 'static bool display_space_for_card(')
+        + function(screen, 'static bool chat_spans_fit(')
+        + function(screen, 'static lv_obj_t *chat_group(')
+        + function(screen, 'static void render_chat_spans(')
+        + function(screen, 'static lv_obj_t *add_message(')
+        + function(screen, 'static void render_recent_messages(')
+        + function(screen, 'void board_screen_message_result(')
+        + function(screen, 'void board_screen_history_result(')
+        + function(screen, 'static void render_message_page(')
+        + 'static void base(void){\n'
+        + section(screen, '    font_small = mageai_cjk_11;', '    lv_obj_t *header_left = inline_row(')
+        + '    label(header,SCREEN_W==240 ? "Y2":"ES3C40P", &font_small, DIM);label(header,"LVGL", &font_small, DIM);\n'
+        + section(screen, '    shell = column(screen, 0);', '    toast_box = column(')
+        + ' }\nstatic lv_obj_t *page(shell_page_t page){\n'
+        + '    shell_page = page;lv_obj_clean(shell);lv_obj_set_style_pad_hor(shell, PAGE_INSET, 0);\n'
+        + '    shell_header(tr(page==SHELL_MESSAGE ? "消息原文":"语音速记"), page==SHELL_MESSAGE ? SHELL_AGENT:SHELL_HOME);\n'
+        + section(screen, '    lv_obj_t *content = column(shell, 7);', '        case SHELL_USAGE:\n            usage_content')
+        + section(screen, '        case SHELL_STUDIO_VOICE: {', '#if CONFIG_MAGEAI_ES3C40P\n        case SHELL_NOTE_HISTORY:')
+        + '        default:abort();\n    }\n    lv_obj_update_layout(lv_screen_active());return content;\n}\n'
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cjson", type=Path, default=Path(os.getenv("IDF_PATH", "")) / "components/json/cJSON")
     parser.add_argument("--ui", action="store_true", help="Build host LVGL and run both screens in three languages")
     parser.add_argument("--lvgl", type=Path, help="Reuse host liblvgl.a and lv_conf.h from this directory")
+    parser.add_argument("--board-pool", action="store_true", help="Build host LVGL with a 64 KiB base pool for --ui")
     parser.add_argument("--sanitize", action="store_true")
     args = parser.parse_args()
+    if args.board_pool and (args.lvgl or not args.ui):
+        parser.error("--board-pool requires --ui and cannot change a prebuilt --lvgl library")
     wifi, audio, app, screen = ((MAIN / name).read_text() for name in
                               ("es3c40p_wifi.c", "es3c40p_audio.c", "mageai.c", "es3c40p_screen.c"))
     studio = (MAIN / "mageai_studio.h").read_text()
@@ -67,8 +121,32 @@ def main():
             for params in runs:
                 subprocess.run([out / name, *params], check=True)
 
-        test("page_sync", function(screen, "void board_screen_schedule_page_sync(")
+        test("y2_power_key", section((MAIN / "es3c40p.h").read_text(), "#define BOARD_Y2_SDA_PIN", "void board_y2_charging_init(")
+             + function(app, "static bool y2_prepare_sleep_pins(")
+             + function(app, "static void y2_start_power_management(")
+             + section(app, "static void y2_latch_power(", "\n#endif"))
+        chip = (MAIN / "yixing_y2_battery.c").read_text()
+        battery = (MAIN / "board_battery.c").read_text()
+        test("battery_sampling", section((MAIN / "es3c40p.h").read_text(), "typedef struct {\n    int raw,",
+                                         "#else\n#define BOARD_NAME")
+             + section(chip, "static int read_register(", "y2_charge_signal_t board_y2_charging_sample(")
+             + function(chip, "y2_charge_signal_t board_y2_charging_sample(")
+             + section(battery, "#define BATTERY_OFFSET_MV 7", "#else")
+             + section(battery, "static portMUX_TYPE snapshot_lock", "#else\nstatic atomic_int battery_mv")
+             + function(battery, "static int estimate_percent(") + function(battery, "int board_battery_percent(")
+             + function(battery, "int board_battery_sample("), [MAIN / "yixing_y2_battery_estimate.c"],
+             [(), ("c",), ("p",), ("l",)])
+        test("page_sync", function(screen, "bool board_screen_page_retrying(")
+             + function(screen, "void board_screen_schedule_page_sync(")
+             + function(screen, "static uint32_t screen_tick_ms(")
+             + function(screen, "static void reset_page_sync(bool requested, bool same_page)\n{")
+             + function(screen, "static void finish_page_sync(")
              + function(screen, "const char *board_screen_take_page_sync(")
+             + function(screen, "void board_screen_page_sync_missed(")
+             + function(screen, "static const char *field(const cJSON *record, const char *name)\n{")
+             + function(screen, "static bool pending_matches_view(")
+             + function(screen, "static void observe_page_snapshot(")
+             + function(screen, "static bool finish_page_read(")
              + function(app, "static void retry_session(")
              + function(app, "static void poll_wifi("))
         imports = (MAIN / "mageai_app_import.c").read_text()
@@ -139,10 +217,10 @@ def main():
              + function(audio, "static esp_err_t record_streams(")
              + section(app, "static bool note_active;", "static int64_t studio_record_released;")
              + function(app, "static bool submit_note_segment(")
-             + section(app, "static void abort_note(", "static void handle_recording(")
+             + section(app, "static void report_note(", "static void handle_recording(")
              + section(app, "static void handle_recording(", "    if (result.streamed)") + "}\n")
         if args.ui or args.lvgl:
-            lvgl = args.lvgl or build_lvgl(out)
+            lvgl = args.lvgl or build_lvgl(out, args.board_pool)
             handlers = (section(screen, "static unsigned draft_ticket =", "static void set_screen_awake(")
                         + section(screen, "static lv_obj_t *choice_panel;", "static lv_obj_t *wifi_setup_panel;")
                         + section(screen, "enum {\n    PAPER =", "typedef enum {\n    SHELL_HOME")
@@ -167,11 +245,15 @@ def main():
                         + section(screen, "    choice_overlay = plain(screen);", "    visible_view = VIEW_SESSIONS;")
                         + "}\n")
             for y2 in (0, 1):
-                test("choice_ui", handlers, [
+                flags = [
                     "-I", lvgl, "-I", ROOT / "managed_components/lvgl__lvgl", "-DLV_CONF_INCLUDE_SIMPLE",
                     f"-DCONFIG_MAGEAI_YIXING_Y2={y2}", MAIN / "es3c40p_strings.c",
                     *sorted((MAIN / "fonts").glob("*.c")), lvgl / "liblvgl.a", "-lm",
-                ], [(str(lang),) for lang in range(3)])
+                ]
+                test("choice_ui", handlers, flags, [(str(lang),) for lang in range(3)])
+                test("reader_ui", reader_handlers(screen), [
+                    MAIN / "chat_markdown.c", MAIN / "third_party/md4c/md4c.c", *flags,
+                ], [(), ("low-memory",), ("en",), ("ja",)])
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 
 #include <assert.h>
 #include <string.h>
+#include <stdio.h>
 
 static const char *find_run(const chat_markdown_t *message, chat_markdown_style_t style, const char *text)
 {
@@ -12,8 +13,94 @@ static const char *find_run(const chat_markdown_t *message, chat_markdown_style_
     return NULL;
 }
 
+static void collect_page(const chat_markdown_t *page, char *out)
+{
+    assert(page->count && page->count <= CHAT_MARKDOWN_PAGE_RUNS);
+    size_t bytes = 0;
+    for (size_t i = 0; i < page->count; ++i) {
+        const char *run = page->text + page->runs[i].offset;
+        assert(((unsigned char)*run & 0xc0) != 0x80);
+        bytes += strlen(run);
+        assert(bytes <= CHAT_MARKDOWN_PAGE_BYTES);
+        strcat(out, run);
+    }
+}
+
+static void paged_message(void)
+{
+    chat_markdown_t md;
+    unsigned pages;
+    assert(chat_markdown_page("no markup", 0, &md, &pages) == CHAT_MD_PLAIN && pages == 0);
+    char text[33000] = "# ", rebuilt[33000] = "";
+    for (int i = 0; i < 6000; ++i) memcpy(text + 2 + 3 * i, "文", 3);
+    for (unsigned i = 0; i < 15; ++i) {
+        assert(chat_markdown_page(text, i, &md, &pages) == CHAT_MD_FORMATTED);
+        assert(pages == 15 && md.count == 1 && md.runs[0].style == CHAT_MD_HEADING);
+        collect_page(&md, rebuilt);
+        chat_markdown_free(&md);
+    }
+    assert(!strcmp(rebuilt, text + 2));
+    strcpy(text, "~~~txt\n");
+    for (int i = 0; i < 180; ++i) strcat(text, "|x| **literal** 世界\n");
+    strcpy(rebuilt, "");
+    strcat(text, "~~~\n");
+    pages = 1;
+    for (unsigned i = 0; i < pages; ++i) {
+        assert(chat_markdown_page(text, i, &md, &pages) == CHAT_MD_FORMATTED);
+        assert(pages >= 3 && md.count == 1 && md.runs[0].style == CHAT_MD_CODE);
+        collect_page(&md, rebuilt);
+        chat_markdown_free(&md);
+    }
+    text[strlen(text) - 4] = 0;
+    assert(!strcmp(rebuilt, text + 7));
+    strcpy(text, "|机型|结果|备注|\n|-|-|-|\n");
+    for (int i = 1; i <= 60; ++i) {
+        char row[128];
+        snprintf(row, sizeof(row), "|Y%02d||完成 \\| %02d|\n", i, i);
+        strcat(text, row);
+    }
+    pages = 1;
+    int rows = 0;
+    for (unsigned i = 0; i < pages; ++i) {
+        assert(chat_markdown_page(text, i, &md, &pages) == CHAT_MD_FORMATTED);
+        assert(pages > 1 && md.runs[0].style == CHAT_MD_STRONG);
+        char view[CHAT_MARKDOWN_PAGE_BYTES + 1] = "";
+        collect_page(&md, view);
+        const char *p = view;
+        while (*p) {
+            char row[128];
+            ++rows;
+            snprintf(row, sizeof(row), "机型：Y%02d\n结果：\n备注：完成 | %02d", rows, rows);
+            assert(!strncmp(row, p, strlen(row)));
+            p += strlen(row);
+            if (*p) { assert(!strncmp(p, "\n\n", 2)); p += 2; }
+        }
+        chat_markdown_free(&md);
+    }
+    assert(rows == 60);
+    strcpy(text, "|机型|备注|\n|-|-|\n|Y2|");
+    for (int i = 0; i < 1100; ++i) strcat(text, "长");
+    strcat(text, "|\n");
+    unsigned seen = 0;
+    pages = 1;
+    for (unsigned i = 0; i < pages; ++i) {
+        assert(chat_markdown_page(text, i, &md, &pages) == CHAT_MD_FORMATTED);
+        assert(find_run(&md, CHAT_MD_STRONG, "备注"));
+        char view[CHAT_MARKDOWN_PAGE_BYTES + 1] = "";
+        collect_page(&md, view);
+        for (const char *at = view; (at = strstr(at, "长")); at += 3) ++seen;
+        chat_markdown_free(&md);
+    }
+    assert(seen == 1100 && pages == 3);
+    memset(text, 'a', sizeof(text) - 1);
+    text[sizeof(text)-1] = 0;
+    assert(chat_markdown_page(text, 0, &md, &pages) == CHAT_MD_FALLBACK && !md.text && !md.runs);
+    puts("PASS paged Markdown, long UTF-8, code fences, 60 rows, empty columns and escaped pipes");
+}
+
 int main(void)
 {
+    paged_message();
     chat_markdown_t message;
     assert(!chat_markdown_parse("普通文本\n保留原来的换行和下划线 a_b。", &message));
     assert(!chat_markdown_parse("Unmatched ** remains visible", &message));

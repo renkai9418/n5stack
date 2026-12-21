@@ -147,7 +147,21 @@ static void page_cases(void)
     reply = NULL;
     assert(!process_job(&job, &result) && !session_context_ready(SID));
     strcpy(job.action, "read-more");
-    relay = relay_message_expansion = true;
+    reply = "{\"messages\":[]}";
+    page = process_job(&job, &result);
+    assert(page && strstr(url, "/history") && !strchr(url, '?'));
+    cJSON_Delete(page);
+    reply = "{\"session\":{\"id\":\"" SID "\"},\"turn\":{\"state\":\"running\",\"turnId\":\"original\"},"
+        "\"fence\":7,\"serverTime\":1750000000000,\"messageExpansion\":true}";
+    cJSON_Delete(history(SID, &result));
+    reply = "{\"messages\":[],\"fence\":888}";
+    page = process_job(&job, &result);
+    assert(page && strstr(url, "?expand=start") && session_context.fence == 7);
+    cJSON_Delete(page);
+    strcpy(job.text, "bad&id");
+    assert(!process_job(&job, &result));
+    strcpy(job.text, "start");
+    relay = true;
     reply = "{\"session\":{\"id\":\"B\"}}";
     assert(!process_job(&job, &result));
     reply = "{\"messages\":[]}";
