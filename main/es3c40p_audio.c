@@ -184,7 +184,7 @@ static void close_microphone(void)
 #endif
 }
 
-static esp_err_t record_opus(board_voice_stream_t *stream, size_t limit, bool note)
+static esp_err_t record_opus(board_voice_stream_t *stream, size_t limit, bool note, bool continuation)
 {
     esp_opus_enc_config_t config = {
         .sample_rate = BOARD_AUDIO_RATE, .channel = 1, .bits_per_sample = 16,
@@ -198,7 +198,7 @@ static esp_err_t record_opus(board_voice_stream_t *stream, size_t limit, bool no
         int16_t pcm[BOARD_AUDIO_RATE * BOARD_OPUS_FRAME_MS / 1000];
         size_t used = 0;
         unsigned packet = 0;
-        note_boundary_t boundary = {0};
+        note_boundary_t boundary = {.continuation = continuation};
         while (!atomic_load(&stream->cancelled)) {
             size_t frame_bytes = 0;
             while (frame_bytes < sizeof(pcm) && used < limit &&
@@ -258,7 +258,7 @@ static esp_err_t record_streams(board_voice_stream_t *stream, board_voice_segmen
             const unsigned remaining = NOTE_MAX_SAMPLES - total;
             const unsigned cap = NOTE_MAX_FRAMES * BOARD_OPUS_FRAME_SAMPLES;
             const size_t bytes = (remaining < cap ? remaining : cap) * sizeof(int16_t);
-            result = record_opus(stream, submit ? bytes : BOARD_AUDIO_MAX_BYTES, submit != NULL);
+            result = record_opus(stream, submit ? bytes : BOARD_AUDIO_MAX_BYTES, submit != NULL, total != 0);
         }
         const bool cancelled = atomic_load(&stream->cancelled);
         stream->complete = result == ESP_OK && !cancelled;

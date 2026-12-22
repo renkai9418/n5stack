@@ -889,6 +889,41 @@ static void send_screen_chunks(unsigned id, unsigned start)
 }
 #endif
 
+#if CONFIG_MAGEAI_DISPLAY_BOARD
+// A closed USB console can miss the end of a recording. Retain only numeric
+// diagnostics, never a transcript, token, server response or audio buffer.
+#define NOTE_TRACE_SIZE 16
+typedef struct {
+    unsigned draft, segment, job, samples, encoded, decoded, bytes;
+    int status;
+    unsigned attempts;
+    bool steady_noise;
+} note_trace_t;
+static note_trace_t note_trace[NOTE_TRACE_SIZE];
+static unsigned trace_written, trace_left;
+
+static void poll_note_trace(void)
+{
+    if (!trace_left) return;
+    const note_trace_t *entry = &note_trace[(trace_written - trace_left) % NOTE_TRACE_SIZE];
+    cJSON *frame = cJSON_CreateObject();
+    if (!frame) return;
+    cJSON_AddStringToObject(frame, "type", "note-sample");
+    cJSON_AddNumberToObject(frame, "draft", entry->draft);
+    cJSON_AddNumberToObject(frame, "segment", entry->segment);
+    cJSON_AddNumberToObject(frame, "job", entry->job);
+    cJSON_AddNumberToObject(frame, "samples", entry->samples);
+    cJSON_AddNumberToObject(frame, "encodedSamples", entry->encoded);
+    cJSON_AddNumberToObject(frame, "decodedSamples", entry->decoded);
+    cJSON_AddNumberToObject(frame, "segmentBytes", entry->bytes);
+    cJSON_AddNumberToObject(frame, "httpStatus", entry->status);
+    cJSON_AddNumberToObject(frame, "attempts", entry->attempts);
+    cJSON_AddBoolToObject(frame, "steadyNoise", entry->steady_noise);
+    cJSON_AddNumberToObject(frame, "remaining", --trace_left);
+    write_frame(frame);
+}
+#endif
+
 static void command(const char *line)
 {
 #if CONFIG_MAGEAI_DISPLAY_BOARD
@@ -898,6 +933,12 @@ static void command(const char *line)
         return;
     }
 #endif
+    if (!strcmp(line, "note-log")) {
+        if (note_active) status("busy", NULL);
+        else if (!trace_written) status("note-log-empty", NULL);
+        else trace_left = trace_written < NOTE_TRACE_SIZE ? trace_written : NOTE_TRACE_SIZE;
+        return;
+    }
     // The original draft stays visible but locked until a definitive answer or explicit discard.
     if (receipt_seq && (!strcmp(line, "confirm") || !strncmp(line, "draft ", 6) ||
                         !strcmp(line, "record-start") || !strcmp(line, "redo"))) {
@@ -2282,6 +2323,14 @@ static void speech_metrics(const studio_result_t *result, const char *type)
         cJSON_AddNumberToObject(frame, "bytesBefore", note_upload.bytes);
         const char *value = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(result->data, "transcript"));
         if (value) cJSON_AddNumberToObject(frame, "segmentBytes", strlen(value));
+        trace_left = 0;
+        note_trace[trace_written++ % NOTE_TRACE_SIZE] = (note_trace_t){
+            .draft = p->draft, .segment = p->converted + p->empty + p->silent + p->punctuation + 1,
+            .job = result->note_job, .samples = result->samples, .encoded = result->encoded_samples,
+            .decoded = cJSON_IsNumber(decoded) && decoded->valueint > 0 ? decoded->valueint : 0,
+            .bytes = value ? strlen(value) : 0, .status = result->http_status, .attempts = result->attempts,
+            .steady_noise = head && atomic_load(&head->finished) && head->steady_noise,
+        };
     }
     cJSON_AddNumberToObject(frame, "attempts", result->attempts);
     cJSON_AddNumberToObject(frame, "httpStatus", result->http_status);
@@ -2482,6 +2531,7 @@ void app_main(void)
 #endif
         poll_wifi();
         poll_studio();
+        poll_note_trace();
         poll_note();
         board_app_import_poll();
 #if CONFIG_MAGEAI_OTA_UPDATES

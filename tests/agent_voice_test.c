@@ -11,7 +11,16 @@ static note_buffer_t note_buffer;
 
 #define CONFIG_MAGEAI_DISPLAY_BOARD 1
 #define BOARD_ANSWER_MAX_BYTES 768
-#define write_frame(frame) cJSON_Delete(frame)
+static unsigned expected_job;
+static void write_frame(cJSON *frame)
+{
+    if (!strcmp(cJSON_GetObjectItem(frame, "type")->valuestring, "note-sample")) {
+        assert(cJSON_GetObjectItem(frame, "job")->valueint == expected_job++);
+        assert(cJSON_GetObjectItem(frame, "segmentBytes")->valueint == 6);
+        assert(!cJSON_GetObjectItem(frame, "transcript"));
+    }
+    cJSON_Delete(frame);
+}
 #define board_screen_voice_presented() 0
 #define board_wifi_unpaired() false
 static int64_t now = 1000;
@@ -80,6 +89,17 @@ static void transcript(const char *text)
 
 int main(void)
 {
+    studio_result_t r = {.kind = STUDIO_NOTE, .data = cJSON_CreateObject(), .http_status = 200};
+    cJSON_AddStringToObject(r.data, "transcript", "示例");
+    for (unsigned n = 1; n <= NOTE_TRACE_SIZE + 3; ++n) {
+        r.note_job = note_upload.in_flight = n;
+        speech_metrics(&r, "studio-note-metrics");
+    }
+    cJSON_Delete(r.data);
+    expected_job = 4;
+    trace_left = NOTE_TRACE_SIZE;
+    while (trace_left) poll_note_trace();
+    assert(expected_job == NOTE_TRACE_SIZE + 4);
     strcpy(draft, "original");
     char oversized[1025];
     memset(oversized, 'x', sizeof(oversized) - 1);

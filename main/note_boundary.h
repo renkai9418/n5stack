@@ -10,7 +10,15 @@
 typedef struct {
     uint32_t floor, min_power, peak_power;
     unsigned active_until;
+    bool continuation;
 } note_boundary_t;
+
+static inline bool note_steady_noise(const note_boundary_t *state, unsigned samples)
+{
+    // Above the lowest noise range require a tighter spread.
+    return samples >= 16000 && state->peak_power < 48 * 48 &&
+        state->peak_power * 100 <= state->min_power * (state->peak_power < 32 * 32 ? 180 : 130);
+}
 
 static inline bool note_end_frame(note_boundary_t *state, unsigned frame, const int16_t *pcm, unsigned count)
 {
@@ -25,17 +33,17 @@ static inline bool note_end_frame(note_boundary_t *state, unsigned frame, const 
         squares += (int32_t)pcm[i] * pcm[i];
     }
     const uint32_t power = squares / count;
-    if (frame == 1 || power < state->min_power) state->min_power = power;
+    // A digital-zero startup frame is not an estimate of the room noise.
+    const bool initial = frame == 1 || (frame == 2 && state->peak_power == 0);
+    if (initial || power < state->min_power) state->min_power = power;
     if (power > state->peak_power) state->peak_power = power;
     const uint32_t level = sum / count;
-    if (frame == 1 || level < state->floor) state->floor = level;
+    if (initial || level < state->floor) state->floor = level;
     if (level > state->floor + state->floor / 2 + 5) state->active_until = frame + 6;
+    // Give a late speaker a fresh window without dropping any source frames.
+    // Limit this to the opening 4.8 seconds. Repeating it throughout a note
+    // would create extra uploads and very short, noisy tails.
+    if (!state->continuation && frame == 80 && note_steady_noise(state, frame * BOARD_OPUS_FRAME_SAMPLES))
+        return true;
     return frame >= NOTE_MAX_FRAMES || (frame >= 100 && frame >= state->active_until);
-}
-
-static inline bool note_steady_noise(const note_boundary_t *state, unsigned samples)
-{
-    // Use all real microphone frames, including the partial tail but not codec padding.
-    return samples >= 16000 && state->peak_power < 32 * 32 &&
-        state->peak_power * 100 <= state->min_power * 180;
 }

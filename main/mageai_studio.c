@@ -111,6 +111,7 @@ static bool stream_audio(esp_http_client_handle_t client, board_voice_stream_t *
     char chunk[STUDIO_CHUNK_PREFIX_BYTES + STUDIO_AUDIO_CHUNK_BYTES + sizeof(STUDIO_CHUNK_FINISH) - 1];
     uint8_t *payload = (uint8_t *)chunk + STUDIO_CHUNK_PREFIX_BYTES;
     unsigned sent = 0;
+    int64_t flush_at = 0;
     const int64_t deadline = esp_timer_get_time() + 17000000;
     while (!atomic_load(&stream->cancelled) && board_wifi_online() && esp_timer_get_time() < deadline) {
         const bool finished = atomic_load(&stream->finished);
@@ -120,6 +121,19 @@ static bool stream_audio(esp_http_client_handle_t client, board_voice_stream_t *
                 "recording-error" : "recording-too-short", sizeof(result->error));
             return false;
         }
+        // The voice socket uses TCP_NODELAY. Send the first frame immediately,
+        // then coalesce up to four live note frames into one TLS write. Never
+        // wait for an extra frame on release, during replay or in Agent Link.
+        if (result->kind == STUDIO_NOTE && sent && !finished &&
+            available > sent && available - sent < 4) {
+            const int64_t now = esp_timer_get_time();
+            if (!flush_at) flush_at = now + 3LL * BOARD_OPUS_FRAME_MS * 1000;
+            if (now < flush_at) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+                continue;
+            }
+        }
+        flush_at = 0;
         size_t length = 0;
         while (sent < available) {
             const board_opus_packet_t *packet = &stream->packets[sent];

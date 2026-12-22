@@ -201,6 +201,7 @@ def main():
         test("agent_voice", section(studio, "typedef enum", "esp_err_t board_studio_init")
              + "static studio_result_t slot;\n#define board_studio_take_result(r) (*(r) = slot, true)\n"
              + section(app, "static int64_t studio_record_released;", "static bool waiting_transcript;")
+             + section(app, "#define NOTE_TRACE_SIZE", "\n#endif")
              + function(app, "static void speech_timing(") + function(app, "static void speech_metrics(")
              + function(app, "static void poll_studio(")
              + "static void reset_link(void) {\n"
@@ -214,6 +215,11 @@ def main():
              + function(app, "static void screen_draft_action(")
              + function(app, "static void resume_deferred_confirm("))
         test("note_capture", function(audio, "static esp_err_t record_opus("))
+        transport = (MAIN / "mageai_studio.c").read_text()
+        test("note_transport", section(studio, "typedef enum", "esp_err_t board_studio_init")
+             + section(transport, "#define STUDIO_AUDIO_CHUNK_BYTES", "typedef struct")
+             + function(transport, "static bool write_audio_chunk(")
+             + function(transport, "static bool stream_audio("))
         test("note_upload", section(studio, "typedef enum", "esp_err_t board_studio_init")
              + section(audio, "#define NOTE_MAX_SAMPLES", "#if CONFIG_MAGEAI_YIXING_Y2")
              + section(audio, "board_voice_stream_t *board_voice_stream_create(", "esp_err_t board_mic_init(")

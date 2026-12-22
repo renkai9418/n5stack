@@ -19,7 +19,7 @@ static unsigned captured, last_loud_frame, stop;
 static int read_microphone(int16_t *pcm, size_t bytes)
 {
     const unsigned frame = 1 + captured / BOARD_OPUS_FRAME_SAMPLES;
-    int level = frame >= 98 && frame <= last_loud_frame ? 400 : 8;
+    int level = frame >= 98 && frame <= last_loud_frame ? 400 : (last_loud_frame ? 64 : 8);
     for (size_t i = 0; i < bytes / 2; ++i) pcm[i] = i % 2 ? level : -level;
     captured += bytes / 2;
     if (captured == stop) atomic_store(&released, true);
@@ -35,14 +35,14 @@ static int esp_opus_enc_process(void *encoder, esp_audio_enc_in_frame_t *in, esp
 }
 #include "note_capture.inc"
 
-static void check(bool note, unsigned loud, unsigned release, unsigned expected, unsigned packets)
+static void check(bool note, bool continuation, unsigned loud, unsigned release, unsigned expected, unsigned packets)
 {
     board_voice_stream_t s = {0};
     captured = 0;
     last_loud_frame = loud;
     stop = release;
     atomic_store(&released, false);
-    assert(record_opus(&s, 2 * 128000, note) == ESP_OK);
+    assert(record_opus(&s, 2 * 128000, note, continuation) == ESP_OK);
     assert(s.samples == expected && captured == expected && s.published == packets);
     assert(s.steady_noise == (note && !loud && expected >= BOARD_AUDIO_RATE));
     assert(s.encoded_samples == (note ? board_note_encoded_samples(expected) : expected));
@@ -51,11 +51,13 @@ static void check(bool note, unsigned loud, unsigned release, unsigned expected,
 
 int main(void)
 {
-    check(true, 0, 0, 96000, 101);
-    check(true, 104, 0, 110 * 960, 111);
-    check(true, 150, 0, 132 * 960, 133);
-    check(true, 150, 96000 + 320, 96320, 101);
-    check(true, 0, 320, 320, 5);
-    check(false, 0, 0, 128000, 134);
+    check(true, false, 0, 0, 76800, 81);
+    check(true, true, 0, 0, 96000, 101);
+    check(true, false, 1, 0, 96000, 101);
+    check(true, false, 104, 0, 110 * 960, 111);
+    check(true, false, 150, 0, 132 * 960, 133);
+    check(true, false, 150, 96000 + 320, 96320, 101);
+    check(true, false, 0, 320, 320, 5);
+    check(false, false, 0, 0, 128000, 134);
     puts("PASS note capture pause, hard limit, release guard and Agent Link");
 }

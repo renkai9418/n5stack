@@ -33,7 +33,7 @@ static bool board_screen_note_append(const char *text) { return note_append(&dra
 static void board_mic_end(void) { released = true; }
 static int open_microphone(void) { return 0; }
 static void close_microphone(void) {}
-static int record_opus(board_voice_stream_t *stream, size_t bytes, bool note);
+static int record_opus(board_voice_stream_t *stream, size_t bytes, bool note, bool continuation);
 static bool board_studio_transcribe_note(board_voice_stream_t *stream, unsigned id)
 {
     if (busy) return false;
@@ -115,8 +115,9 @@ static void segment(unsigned number)
     poll_note();
 }
 
-static int record_opus(board_voice_stream_t *s, size_t bytes, bool note)
+static int record_opus(board_voice_stream_t *s, size_t bytes, bool note, bool continuation)
 {
+    assert(continuation == (count != 0));
     assert(note && bytes >= 192000 && bytes <= 253440 && note_head(&note_buffer));
     bytes = 192000;
     s->samples = bytes / 2;
@@ -147,6 +148,17 @@ int main(void)
     note_boundary_t boundary = {0};
     int16_t speech[960], quiet[960] = {0};
     for (unsigned i = 0; i < 960; ++i) speech[i] = i % 2 ? 900 : -900;
+    assert(!note_end_frame(&boundary, 1, quiet, 960));
+    for (unsigned i = 0; i < 960; ++i) quiet[i] = i % 2 ? 36 : -36;
+    for (unsigned i = 2; i < 80; ++i) assert(!note_end_frame(&boundary, i, quiet, 960));
+    assert(note_end_frame(&boundary, 80, quiet, 960));
+    assert(note_steady_noise(&boundary, 76800));
+    note_boundary_t soft = boundary;
+    for (unsigned i = 0; i < 960; ++i) quiet[i] = i % 2 ? 42 : -42;
+    note_end_frame(&soft, 81, quiet, 960);
+    assert(!note_steady_noise(&soft, 77760));
+    boundary = (note_boundary_t){0};
+    for (unsigned i = 0; i < 960; ++i) quiet[i] = i % 2 ? 65 : -65;
     for (unsigned i = 1; i < 100; ++i) assert(!note_end_frame(&boundary, i, quiet, 960));
     assert(note_end_frame(&boundary, 100, quiet, 960));
     for (unsigned i = 100; i <= 112; ++i) assert(!note_end_frame(&boundary, i, speech, 960));
