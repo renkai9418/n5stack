@@ -20,6 +20,7 @@
 #include "esp_lcd_panel_ops.h"
 #if CONFIG_MAGEAI_YIXING_Y2
 #include "esp_lcd_panel_vendor.h"
+#include "yixing_y2_touch.h"
 #else
 #include "esp_lcd_st7796.h"
 #endif
@@ -88,7 +89,19 @@ static uint32_t screen_tick_ms(void)
 static bool screen_powered = true;
 static uint16_t screen_idle_seconds = DEFAULT_SCREEN_IDLE_SECONDS;
 static int64_t screen_activity_us;
+#if CONFIG_MAGEAI_YIXING_Y2
+static i2c_master_dev_handle_t y2_touch;
+static atomic_uint touch_reads, touch_errors, touch_presses;
+
+void board_y2_touch_stats(cJSON *frame)
+{
+    cJSON_AddNumberToObject(frame, "touchReads", atomic_load(&touch_reads));
+    cJSON_AddNumberToObject(frame, "touchErrors", atomic_load(&touch_errors));
+    cJSON_AddNumberToObject(frame, "touchPresses", atomic_load(&touch_presses));
+}
+#else
 static lv_indev_read_cb_t touch_driver_read;
+#endif
 typedef struct { bool down, consumed; } screen_touch_t;
 static screen_touch_t physical_touch, simulated_touch;
 
@@ -160,7 +173,30 @@ static void filter_screen_touch(lv_indev_data_t *data, screen_touch_t *touch)
 
 static void screen_touch_read(lv_indev_t *input, lv_indev_data_t *data)
 {
+#if CONFIG_MAGEAI_YIXING_Y2
+    static bool wait_up;
+    const uint8_t reg = 0x02;
+    uint8_t packet[5];
+    int x = 0, y = 0;
+    const esp_err_t err = i2c_master_transmit_receive(y2_touch, &reg, 1, packet, sizeof(packet), 20);
+    const y2_touch_state_t state = err == ESP_OK ? y2_touch_decode(packet, &x, &y) : Y2_TOUCH_INVALID;
+    atomic_fetch_add(&touch_reads, 1);
+    data->state = LV_INDEV_STATE_RELEASED;
+    if (state == Y2_TOUCH_INVALID) {
+        atomic_fetch_add(&touch_errors, 1);
+        // A failed read must never confirm the button under a held finger.
+        if (physical_touch.down) lv_indev_wait_release(input);
+        wait_up = true;
+    } else if (state == Y2_TOUCH_UP) {
+        wait_up = false;
+    } else if (!wait_up) {
+        if (!physical_touch.down) atomic_fetch_add(&touch_presses, 1);
+        data->point = (lv_point_t){x, y};
+        data->state = LV_INDEV_STATE_PRESSED;
+    }
+#else
     touch_driver_read(input, data);
+#endif
     filter_screen_touch(data, &physical_touch);
 }
 
@@ -3713,37 +3749,49 @@ esp_err_t board_screen_start(i2c_master_bus_handle_t i2c, board_command_fn comma
     }
     if (!screen_awake) return ESP_FAIL;
 
-    esp_lcd_panel_io_i2c_config_t touch_io = ESP_LCD_TOUCH_IO_I2C_FT5x06_CONFIG();
 #if CONFIG_MAGEAI_YIXING_Y2
-    touch_io.scl_speed_hz = 400000;
-#endif
+    // Use bounded I2C transactions. The generic LCD IO waits forever and the
+    // LVGL port aborts on a failed read. GPIO7 also resets the LCD, so leave it alone.
+    const i2c_device_config_t touch_cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = ESP_LCD_TOUCH_IO_I2C_FT5x06_ADDRESS, .scl_speed_hz = 400000,
+    };
+    ESP_RETURN_ON_ERROR(i2c_master_bus_add_device(i2c, &touch_cfg, &y2_touch), TAG, "touch IO");
+    // Same thresholds and scan periods as the board's FT5x06 driver.
+    static const uint8_t settings[][2] = {
+        {0x80, 70}, {0x81, 60}, {0x82, 16}, {0x83, 60}, {0x84, 10},
+        {0x85, 20}, {0x87, 2}, {0x88, 12}, {0x89, 40},
+    };
+    for (size_t i = 0; i < sizeof(settings) / sizeof(settings[0]); ++i) {
+        if (i2c_master_transmit(y2_touch, settings[i], 2, 20) != ESP_OK)
+            atomic_fetch_add(&touch_errors, 1);
+    }
+    if (!lvgl_port_lock(0)) return ESP_FAIL;
+    lv_indev_t *indev = lv_indev_create();
+    if (!indev) {
+        lvgl_port_unlock();
+        return ESP_ERR_NO_MEM;
+    }
+    lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
+    lv_indev_set_display(indev, disp);
+    touch_timer = lv_indev_get_read_timer(indev);
+#else
+    esp_lcd_panel_io_i2c_config_t touch_io = ESP_LCD_TOUCH_IO_I2C_FT5x06_CONFIG();
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_i2c(i2c, &touch_io, &io), TAG, "touch IO");
     const esp_lcd_touch_config_t touch_config = {
-#if CONFIG_MAGEAI_YIXING_Y2
-        .x_max = SCREEN_W, .y_max = SCREEN_H, .rst_gpio_num = GPIO_NUM_NC,
-        // Poll the FT6336 so a release is sampled even without another INT edge.
-        .int_gpio_num = GPIO_NUM_NC, .levels = {.reset = 0, .interrupt = 0},
-#else
         .x_max = SCREEN_W, .y_max = SCREEN_H, .rst_gpio_num = 18,
         .int_gpio_num = GPIO_NUM_NC, .levels = {.reset = 0, .interrupt = 0},
-#endif
     };
     esp_lcd_touch_handle_t touch;
     ESP_RETURN_ON_ERROR(esp_lcd_touch_new_i2c_ft5x06(io, &touch_config, &touch), TAG, "FT6336U");
     const lvgl_port_touch_cfg_t input = {.disp = disp, .handle = touch};
     lv_indev_t *indev = lvgl_port_add_touch(&input);
-    if (!indev) {
-        return ESP_FAIL;
-    }
-    if (lvgl_port_lock(0)) {
-        touch_driver_read = lv_indev_get_read_cb(indev);
-        lv_indev_set_read_cb(indev, screen_touch_read);
-        lv_timer_set_period(lv_indev_get_read_timer(indev), 12);
-#if CONFIG_MAGEAI_YIXING_Y2
-        touch_timer = lv_indev_get_read_timer(indev);
+    if (!indev || !lvgl_port_lock(0)) return ESP_FAIL;
+    touch_driver_read = lv_indev_get_read_cb(indev);
 #endif
-        lvgl_port_unlock();
-    }
+    lv_indev_set_read_cb(indev, screen_touch_read);
+    lv_timer_set_period(lv_indev_get_read_timer(indev), 12);
+    lvgl_port_unlock();
     return ESP_OK;
 }
 
@@ -4931,7 +4979,7 @@ void board_screen_wifi_setup(const char *ssid, const char *password)
     label(back, tr("退出配网"), &font_body, INK);
     lv_obj_t *prompt = lv_label_create(wifi_setup_panel);
     lv_obj_set_style_text_font(prompt, compact ? &font_small : &font_body, 0);
-    lv_label_set_text(prompt, tr("用系统相机扫码加入热点"));
+    lv_label_set_text(prompt, tr("扫码连接设备热点（无互联网）\n再在手机网页选择 Wi-Fi"));
     label_width(prompt, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_align(prompt, LV_TEXT_ALIGN_CENTER, 0);
     char payload[84];
@@ -4941,7 +4989,7 @@ void board_screen_wifi_setup(const char *ssid, const char *password)
     lv_obj_t *fallback = lv_label_create(wifi_setup_panel);
     lv_obj_set_style_text_font(fallback, compact ? &font_small : &font_body, 0);
     lv_obj_set_style_text_align(fallback, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_text_fmt(fallback, tr("%s\n密码：%s\n192.168.4.1"), ssid, password);
+    lv_label_set_text_fmt(fallback, tr("%s\n密码：%s\n未弹出网页？打开 192.168.4.1"), ssid, password);
     lvgl_port_unlock();
 }
 

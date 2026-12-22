@@ -11,7 +11,7 @@ static const struct {
     const char *ja;
 } messages[] = {
     {"%d 小时", "%d h", "%d 時間"},
-    {"%s\n密码：%s\n192.168.4.1", "%s\nPassword: %s\n192.168.4.1", "%s\nパスワード: %s\n192.168.4.1"},
+    {"%s\n密码：%s\n未弹出网页？打开 192.168.4.1", "%s\nPassword: %s\nNo page? Open 192.168.4.1", "%s\nパスワード: %s\n開かない場合は 192.168.4.1 へ"},
     {"%u 个已授权", "%u authorized", "%u 件許可済み"},
     {"%u 个已绑定", "%u linked", "%u 件連携"},
     {"%u 条需处理", "%u need attention", "%u 件要対応"},
@@ -268,7 +268,7 @@ static const struct {
     {"状态未知", "Unknown", "不明"},
     {"珀斯", "Perth", "パース"},
     {"用手机重新配网", "Set up Wi-Fi with phone", "スマートフォンで Wi-Fi を設定"},
-    {"用系统相机扫码加入热点", "Scan with Camera to join Wi-Fi", "カメラで読み取り接続"},
+    {"扫码连接设备热点（无互联网）\n再在手机网页选择 Wi-Fi", "Scan to join device (no internet)\nSelect Wi-Fi on your phone", "端末に接続（ネット接続なし）\nスマホの画面で Wi-Fi を選択"},
     {"用这台手机开热点", "Use this phone's hotspot", "このスマートフォンのテザリングを使う"},
     {"用量暂不可用", "Usage unavailable", "使用量を取得できません"},
     {"电量低", "Low", "電池残量低"},

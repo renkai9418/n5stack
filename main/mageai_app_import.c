@@ -8,7 +8,7 @@
 #include "es3c40p.h"
 #include "esp_http_server.h"
 #include "esp_timer.h"
-#include "lwip/sockets.h"
+#include "esp_wifi.h"
 #include "mbedtls/base64.h"
 
 #define APP_IMPORT_PORT 8080
@@ -40,17 +40,19 @@ static import_result_t offer_package(unsigned session, char *body, size_t size, 
     return IMPORT_BUSY;
 }
 
-static bool allowed(httpd_req_t *req)
+static bool allowed(httpd_req_t *req, bool read_only)
 {
     char request_host[sizeof(host)];
-    return board_screen_app_import_session() == active_session && !strcmp(req->uri, APP_IMPORT_ROUTE) &&
+    const bool route = !strcmp(req->uri, APP_IMPORT_ROUTE) ||
+        (read_only && (!strcmp(req->uri, APP_IMPORT_ROUTE "?") || !strcmp(req->uri, "/")));
+    return active_session && board_screen_app_import_session() == active_session && route &&
         httpd_req_get_hdr_value_str(req, "Host", request_host, sizeof(request_host)) == ESP_OK &&
         !strcmp(request_host, host);
 }
 
 static esp_err_t page(httpd_req_t *req)
 {
-    if (!allowed(req)) return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, NULL);
+    if (!allowed(req, true)) return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, NULL);
     const char *marker = strstr(import_page, SESSION_MARKER);
     if (!marker) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, NULL);
     const size_t prefix = marker - import_page;
@@ -67,14 +69,20 @@ static esp_err_t page(httpd_req_t *req)
     httpd_resp_set_hdr(req, "X-MageAI-Import", token);
     httpd_resp_set_hdr(req, "Content-Security-Policy", "default-src 'none'; connect-src 'self'; "
         "script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'");
+    // Avoid missing ACKs during the page transfer, without keeping the radio
+    // awake for the entire three-minute import window.
+    wifi_ps_type_t previous;
+    const bool restore = esp_wifi_get_ps(&previous) == ESP_OK && previous != WIFI_PS_NONE &&
+        esp_wifi_set_ps(WIFI_PS_NONE) == ESP_OK;
     esp_err_t err = httpd_resp_send(req, html, length);
+    if (restore) esp_wifi_set_ps(previous);
     free(html);
     return err;
 }
 
 static esp_err_t upload(httpd_req_t *req)
 {
-    if (!allowed(req)) return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, NULL);
+    if (!allowed(req, false)) return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, NULL);
     char submitted_token[sizeof(token)];
     if (httpd_req_get_hdr_value_str(req, "X-MageAI-Import", submitted_token, sizeof(submitted_token)) != ESP_OK ||
         strcmp(submitted_token, token)) return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, NULL);
@@ -121,14 +129,6 @@ static void clear_usb(void)
     usb.size = usb.used = 0;
 }
 
-static esp_err_t open_client(httpd_handle_t handle, int socket)
-{
-    (void)handle;
-    const int nodelay = 1;
-    setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-    return ESP_OK;
-}
-
 void board_app_import_poll(void)
 {
     static int64_t next_check;
@@ -164,14 +164,16 @@ void board_app_import_poll(void)
         config.server_port = APP_IMPORT_PORT;
         config.ctrl_port += 1;
         config.stack_size = 6144;
-        config.recv_wait_timeout = 1;
+        config.recv_wait_timeout = 3;
         config.max_open_sockets = 3;
         config.lru_purge_enable = true;
-        config.open_fn = open_client;
+        // Keep Nagle enabled. HTTPD writes each header in several tiny sends.
         const httpd_uri_t get = {.uri = APP_IMPORT_ROUTE, .method = HTTP_GET, .handler = page};
+        const httpd_uri_t root = {.uri = "/", .method = HTTP_GET, .handler = page};
         const httpd_uri_t post = {.uri = APP_IMPORT_ROUTE, .method = HTTP_POST, .handler = upload};
         if (httpd_start(&server, &config) == ESP_OK &&
             httpd_register_uri_handler(server, &get) == ESP_OK &&
+            httpd_register_uri_handler(server, &root) == ESP_OK &&
             httpd_register_uri_handler(server, &post) == ESP_OK) {
             listening = true;
             char url[APP_IMPORT_URL_BYTES];

@@ -124,6 +124,13 @@ int main(void)
                        .body = PART1 PART2, .content_len = 58};
     assert(upload(&req) == 404 && !preview);
     req.host = "192.0.2.11:8080";
+    req.uri = "/import?";
+    assert(allowed(&req, true) && upload(&req) == 404 && !preview);
+    req.uri = "/";
+    assert(allowed(&req, true) && upload(&req) == 404 && !preview);
+    req.uri = "/import?other";
+    assert(!allowed(&req, true));
+    req.uri = "/import";
     req.content_len = 59;
     assert(upload(&req) == ESP_FAIL && !preview);
     req.content_len = 6001;

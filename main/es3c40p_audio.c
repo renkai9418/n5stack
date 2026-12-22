@@ -1,5 +1,6 @@
 #include "es3c40p.h"
 #include "note_buffer.h"
+#include "note_boundary.h"
 
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -19,7 +20,6 @@
 
 #define MIC_CHUNK_SAMPLES (BOARD_AUDIO_RATE / 50)
 #define MIC_CHUNK_BYTES (MIC_CHUNK_SAMPLES * sizeof(int16_t))
-#define NOTE_SEGMENT_BYTES (BOARD_AUDIO_RATE * sizeof(int16_t) * 6)
 #define NOTE_MAX_SAMPLES (BOARD_AUDIO_RATE * 60U * 60U)
 
 #if CONFIG_MAGEAI_YIXING_Y2
@@ -184,7 +184,7 @@ static void close_microphone(void)
 #endif
 }
 
-static esp_err_t record_opus(board_voice_stream_t *stream, size_t limit)
+static esp_err_t record_opus(board_voice_stream_t *stream, size_t limit, bool note)
 {
     esp_opus_enc_config_t config = {
         .sample_rate = BOARD_AUDIO_RATE, .channel = 1, .bits_per_sample = 16,
@@ -198,7 +198,7 @@ static esp_err_t record_opus(board_voice_stream_t *stream, size_t limit)
         int16_t pcm[BOARD_AUDIO_RATE * BOARD_OPUS_FRAME_MS / 1000];
         size_t used = 0;
         unsigned packet = 0;
-        const bool note = limit == NOTE_SEGMENT_BYTES;
+        note_boundary_t boundary = {0};
         while (!atomic_load(&stream->cancelled)) {
             size_t frame_bytes = 0;
             while (frame_bytes < sizeof(pcm) && used < limit &&
@@ -229,8 +229,12 @@ static esp_err_t record_opus(board_voice_stream_t *stream, size_t limit)
             }
             stream->packets[packet].bytes = output.encoded_bytes;
             atomic_store(&stream->published, ++packet);
+            if (note && frame_bytes && note_end_frame(&boundary, packet, pcm, frame_bytes / sizeof(*pcm))) {
+                limit = used; // Flush the encoder tail without reading another microphone frame.
+            }
         }
         stream->samples = used / sizeof(int16_t);
+        stream->steady_noise = note && note_steady_noise(&boundary, stream->samples);
         stream->encoded_samples = note ? board_note_encoded_samples(stream->samples) : stream->samples;
     }
     esp_opus_enc_close(encoder);
@@ -250,7 +254,12 @@ static esp_err_t record_streams(board_voice_stream_t *stream, board_voice_segmen
         // The Studio worker retains this segment and can upload each published
         // packet while the microphone is still collecting the rest of it.
         if (submit && !submit(stream)) result = ESP_ERR_TIMEOUT;
-        else result = record_opus(stream, submit ? NOTE_SEGMENT_BYTES : BOARD_AUDIO_MAX_BYTES);
+        else {
+            const unsigned remaining = NOTE_MAX_SAMPLES - total;
+            const unsigned cap = NOTE_MAX_FRAMES * BOARD_OPUS_FRAME_SAMPLES;
+            const size_t bytes = (remaining < cap ? remaining : cap) * sizeof(int16_t);
+            result = record_opus(stream, submit ? bytes : BOARD_AUDIO_MAX_BYTES, submit != NULL);
+        }
         const bool cancelled = atomic_load(&stream->cancelled);
         stream->complete = result == ESP_OK && !cancelled;
         total += stream->samples;

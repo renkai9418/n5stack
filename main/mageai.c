@@ -354,6 +354,7 @@ static void info(void)
 #if CONFIG_MAGEAI_YIXING_Y2
     const board_y2_battery_t battery = board_y2_battery_snapshot();
     battery_fields(frame, battery);
+    board_y2_touch_stats(frame);
     cJSON_AddBoolToObject(frame, "idlePowerManagement", idle_pm_enabled);
     cJSON_AddBoolToObject(frame, "foregroundLock", foreground.held);
     cJSON_AddBoolToObject(frame, "powerKeyWake", atomic_load(&power_key_wakeup));
@@ -2103,7 +2104,9 @@ static void note_result(const studio_result_t *result)
         pause_note("voice-response-interrupted", true);
         return;
     }
-    if (text && note_punctuation_only(text)) {
+    if (text && atomic_load(&head->finished) && head->complete && head->steady_noise) {
+        note_upload.progress.silent++;
+    } else if (text && note_punctuation_only(text)) {
         note_upload.progress.punctuation++;
     } else if (text && *note_skip_spaces(text)) {
         if (!board_screen_note_append(text)) {
@@ -2271,6 +2274,8 @@ static void speech_metrics(const studio_result_t *result, const char *type)
         cJSON_AddNumberToObject(frame, "queuedSegments", note_count(&note_buffer));
         cJSON_AddNumberToObject(frame, "emptyBefore", p->empty);
         cJSON_AddNumberToObject(frame, "silentBefore", p->silent);
+        const board_voice_stream_t *head = note_head(&note_buffer);
+        if (head && atomic_load(&head->finished)) cJSON_AddBoolToObject(frame, "steadyNoise", head->steady_noise);
         cJSON_AddNumberToObject(frame, "punctuationBefore", p->punctuation);
         const cJSON *decoded = cJSON_GetObjectItemCaseSensitive(result->data, "audioSamples");
         if (cJSON_IsNumber(decoded)) cJSON_AddNumberToObject(frame, "decodedSamples", decoded->valuedouble);

@@ -4,6 +4,7 @@
 #include <string.h>
 #include "cJSON.h"
 #include "note_buffer.h"
+#include "note_boundary.h"
 #include "note_drafts.h"
 
 typedef int esp_err_t;
@@ -32,7 +33,7 @@ static bool board_screen_note_append(const char *text) { return note_append(&dra
 static void board_mic_end(void) { released = true; }
 static int open_microphone(void) { return 0; }
 static void close_microphone(void) {}
-static int record_opus(board_voice_stream_t *stream, size_t bytes);
+static int record_opus(board_voice_stream_t *stream, size_t bytes, bool note);
 static bool board_studio_transcribe_note(board_voice_stream_t *stream, unsigned id)
 {
     if (busy) return false;
@@ -107,16 +108,17 @@ static void segment(unsigned number)
     assert(s && submit_note_segment(s));
     s->packets[0].bytes = number;
     s->complete = true;
-    s->samples = NOTE_SEGMENT_BYTES / 2;
+    s->samples = 96000;
     s->encoded_samples = board_note_encoded_samples(s->samples);
     atomic_store(&s->finished, true);
     board_voice_stream_release(s);
     poll_note();
 }
 
-static int record_opus(board_voice_stream_t *s, size_t bytes)
+static int record_opus(board_voice_stream_t *s, size_t bytes, bool note)
 {
-    assert(bytes == 192000 && note_head(&note_buffer));
+    assert(note && bytes >= 192000 && bytes <= 253440 && note_head(&note_buffer));
+    bytes = 192000;
     s->samples = bytes / 2;
     s->packets[0].bytes = ++count;
     now += 6000000;
@@ -142,6 +144,30 @@ static void drain(unsigned first, unsigned end)
 
 int main(void)
 {
+    note_boundary_t boundary = {0};
+    int16_t speech[960], quiet[960] = {0};
+    for (unsigned i = 0; i < 960; ++i) speech[i] = i % 2 ? 900 : -900;
+    for (unsigned i = 1; i < 100; ++i) assert(!note_end_frame(&boundary, i, quiet, 960));
+    assert(note_end_frame(&boundary, 100, quiet, 960));
+    for (unsigned i = 100; i <= 112; ++i) assert(!note_end_frame(&boundary, i, speech, 960));
+    for (unsigned i = 113; i < 118; ++i) assert(!note_end_frame(&boundary, i, quiet, 960));
+    assert(note_end_frame(&boundary, 118, quiet, 960));
+    assert(!note_end_frame(&boundary, 131, speech, 960));
+    assert(note_end_frame(&boundary, 132, speech, 960));
+    assert(board_note_encoded_samples(132 * 960) == 127040);
+    assert(!note_steady_noise(&boundary, 126720));
+    note_boundary_t background = {0};
+    for (unsigned i = 0; i < 960; ++i) quiet[i] = i % 2 ? 18 : -18;
+    for (unsigned i = 1; i <= 49; ++i) note_end_frame(&background, i, quiet, 960);
+    assert(note_steady_noise(&background, 47040));
+    assert(!note_steady_noise(&background, 4800));
+    note_end_frame(&background, 50, speech, 320);
+    assert(!note_steady_noise(&background, 47360));
+    start();
+    segment(1); worker->steady_noise = true; transcript("我.");
+    segment(2); transcript("我.");
+    handle_recording((recording_result_t){0});
+    assert(progress.silent == 1 && progress.converted == 1 && !strcmp(note_current(&drafts)->text, "我."));
     start();
     segment(1); respond(NULL);
     segment(2); respond(NULL);

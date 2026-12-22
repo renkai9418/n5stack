@@ -37,7 +37,7 @@ typedef struct board_voice_stream {
     atomic_uint published;
     atomic_bool finished;
     atomic_bool cancelled;
-    bool complete;
+    bool complete, steady_noise;
     unsigned samples;
     unsigned encoded_samples;
     board_opus_packet_t packets[BOARD_OPUS_MAX_PACKETS];

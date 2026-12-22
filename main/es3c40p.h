@@ -25,6 +25,7 @@
 
 void board_y2_charging_init(i2c_master_bus_handle_t bus);
 y2_charge_signal_t board_y2_charging_sample(void);
+void board_y2_touch_stats(cJSON *frame);
 typedef struct {
     int raw, filtered, millivolts;
     bool calibrated, usb_host, low;

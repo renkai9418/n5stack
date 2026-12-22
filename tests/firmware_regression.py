@@ -121,6 +121,8 @@ def main():
             for params in runs:
                 subprocess.run([out / name, *params], check=True)
 
+        test("y2_touch", function(screen, "static void filter_screen_touch(")
+             + function(screen, "static void screen_touch_read("))
         test("y2_power_key", section((MAIN / "es3c40p.h").read_text(), "#define BOARD_Y2_SDA_PIN", "void board_y2_charging_init(")
              + function(app, "static bool y2_prepare_sleep_pins(")
              + function(app, "static void y2_start_power_management(")
@@ -211,8 +213,9 @@ def main():
              + "}\n"
              + function(app, "static void screen_draft_action(")
              + function(app, "static void resume_deferred_confirm("))
+        test("note_capture", function(audio, "static esp_err_t record_opus("))
         test("note_upload", section(studio, "typedef enum", "esp_err_t board_studio_init")
-             + section(audio, "#define NOTE_SEGMENT_BYTES", "#if CONFIG_MAGEAI_YIXING_Y2")
+             + section(audio, "#define NOTE_MAX_SAMPLES", "#if CONFIG_MAGEAI_YIXING_Y2")
              + section(audio, "board_voice_stream_t *board_voice_stream_create(", "esp_err_t board_mic_init(")
              + function(audio, "static esp_err_t record_streams(")
              + section(app, "static bool note_active;", "static int64_t studio_record_released;")
