@@ -388,6 +388,7 @@ static const struct {
     {"重试", "Try again", "再試行"},
     {"附近 Wi-Fi / 已开启的热点", "Nearby Wi-Fi / active hotspot", "近くの Wi-Fi / オンになっているテザリング"},
     {"隐藏密码", "Hide password", "パスワードを隠す"},
+    {"音频已暂存，请稍后补传。", "Audio buffered. Retry later.", "音声を一時保存しました。後で再送してください。"},
     {"音频已暂存，请联网补传。", "Audio held in memory. Reconnect to retry.", "音声を一時保存しました。接続後に再送してください。"},
     {"首尔", "Seoul", "ソウル"},
 };

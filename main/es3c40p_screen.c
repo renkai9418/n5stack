@@ -4726,6 +4726,19 @@ static cJSON *listed_session(cJSON *records, const char *id)
     return NULL;
 }
 
+// Back navigation draws the cached list before the next workbench response.
+static void cache_session_status(const char *id, const char *state, const char *phase, const char *reason)
+{
+    cJSON *item = listed_session(home_cache, id);
+    if (!item || !state[0]) return;
+    const char *keys[] = {"state", "phase", "reason"};
+    const char *values[] = {state, phase, reason};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
+        cJSON_DeleteItemFromObjectCaseSensitive(item, keys[i]);
+        cJSON_AddStringToObject(item, keys[i], values[i]);
+    }
+}
+
 static void clear_chat_cache(void)
 {
     cJSON_Delete(chat_cache);
@@ -4825,6 +4838,7 @@ static void finish_view(const char *detail)
         set_stop_turn(chat ? session_stop_target(pending_turn, pending_turn_id) : "");
         if (!turn_active || !strcmp(pending_turn, "cancelling")) stop_pending = false;
         if (chat) {
+            cache_session_status(pending_session_id, pending_turn, pending_phase, pending_reason);
             if (pending_title[0]) {
                 chat_title_is_placeholder = false;
                 lv_label_set_text(chat_title, pending_title);
@@ -4860,19 +4874,20 @@ static void finish_view(const char *detail)
         if (manual && updated) show_toast("已更新", NULL, GOOD_SOFT);
     } else if (pending_view == VIEW_HISTORY && session_denied(detail)) {
         set_session_access(session_access(detail));
+        const char *state = turn_access == SESSION_READ_ONLY ? "read-only" : "busy";
+        cache_session_status(pending_session_id, state, state, "");
         set_stop_turn("");
         turn_active = stop_pending = false;
         render_choice(NULL);
         if (!show_unconfirmed_delivery()) {
-            display_turn(turn_access == SESSION_READ_ONLY ? "read-only" : "busy", "", false);
+            display_turn(state, "", false);
         }
     } else {
         if (pending_view == VIEW_HISTORY) close_approval_confirmation(NULL);
         if (manual) {
             show_toast("刷新失败", agent_refresh_error(detail), WARN_SOFT);
         } else if (should_report_sync_failure()) {
-            show_toast("同步失败", pending_incomplete ? tr("暂时无法加载，请重试。") :
-                tr("工作站未响应，请稍后重试。"), WARN_SOFT);
+            show_toast("同步失败", agent_refresh_error(detail), WARN_SOFT);
         }
         sync_failed = true;
         if (waiting_history && !recording_active && !transcription_pending) {
@@ -4999,6 +5014,8 @@ static const char *voice_error_message(const char *detail)
     if (!detail) detail = "";
     if (!strcmp(detail, "wifi-offline")) return "请先连接 Wi-Fi";
     if (!strcmp(detail, "note-buffer-full")) return "缓存已满，录音已提前停止。";
+    if (!strcmp(detail, "note-awaiting-reply")) return "等待转写结果，重启后清除";
+    if (!strcmp(detail, "note-upload-delayed")) return "音频已暂存，请稍后补传。";
     if (!strcmp(detail, "note-timeout")) return "音频已暂存，请联网补传。";
     if (!strcmp(detail, "note-discarded")) return "已放弃剩余音频。";
     if (!strcmp(detail, "note-empty-segment")) return "部分片段未识别，请核对。";
@@ -5124,7 +5141,8 @@ void board_screen_status(const char *status, const char *detail)
     } else if (!strcmp(status, "note-buffering") || !strcmp(status, "note-resumed")) {
         note_buffering = !strcmp(status, "note-buffering");
     } else if (!strcmp(status, "note-pending")) {
-        if (studio_voice_button) show_toast("待补传", voice_error_message(detail), WARN_SOFT);
+        if (studio_voice_button) show_toast(note_progress.waiting_reply ? "核对中" : "待补传",
+            voice_error_message(detail), WARN_SOFT);
     } else if (!strcmp(status, "note-finalizing")) {
         note_buffer_full = detail && !strcmp(detail, "note-buffer-full");
         studio_note_recording = false;
@@ -5211,7 +5229,9 @@ void board_screen_status(const char *status, const char *detail)
         render_choice(NULL);
         set_session_access(session_access(detail));
         if (session_denied(detail)) {
-            display_turn(turn_access == SESSION_READ_ONLY ? "read-only" : "busy", "", false);
+            const char *state = turn_access == SESSION_READ_ONLY ? "read-only" : "busy";
+            cache_session_status(visible_session_id, state, state, "");
+            display_turn(state, "", false);
         } else {
             set_turn_status("同步中", WARN);
             show_toast("工作站已变化", draft_visible ? "草稿已保留，请刷新后确认发送。" : "正在刷新会话", WARN_SOFT);

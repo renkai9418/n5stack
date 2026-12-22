@@ -126,6 +126,12 @@ static void test_stop_and_revoke(void)
     visible_items = cJSON_CreateArray();
     shell_page = SHELL_MESSAGE;
     history_waiting = true;
+    cache_session_status("a", "busy", "external-running", "occupied");
+    assert(!strcmp(field(listed_session(home_cache, "a"), "phase"), "external-running"));
+    cache_session_status("a", "idle", "idle", "");
+    assert(!strcmp(field(listed_session(home_cache, "a"), "state"), "idle"));
+    assert(!field(listed_session(home_cache, "a"), "reason")[0]);
+    assert(!field(listed_session(home_cache, "b"), "state")[0]);
     session_unavailable("b");
     assert(visible_items && shell_page == SHELL_MESSAGE && listed_session(home_cache, "a"));
     assert(!listed_session(home_cache, "b"));
@@ -244,7 +250,7 @@ int main(int argc, char **argv)
     board_ui_set_language(atoi(argv[1]));
     lv_init();
     lv_display_t *display = lv_display_create(SCREEN_W, SCREEN_H);
-    static uint16_t pixels[SCREEN_W * SCREEN_H];
+    _Alignas(LV_DRAW_BUF_ALIGN) static uint16_t pixels[SCREEN_W * SCREEN_H];
     lv_display_set_buffers(display, pixels, NULL, sizeof(pixels), LV_DISPLAY_RENDER_MODE_FULL);
     lv_display_set_flush_cb(display, flush);
     chat_state = lv_obj_create(lv_screen_active());

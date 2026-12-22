@@ -43,6 +43,8 @@ static bool board_studio_transcribe_note(board_voice_stream_t *stream, unsigned 
     ++uploads;
     return true;
 }
+static bool portal;
+static bool board_wifi_setup_active(void) { return portal; }
 static bool board_wifi_online(void) { return online; }
 #define board_studio_voice_configured() configured
 static int64_t esp_timer_get_time(void) { return now; }
@@ -189,9 +191,28 @@ int main(void)
     assert(note_active && progress.paused && progress.waiting_reply && allocated == 1 && !atomic_load(&worker->cancelled));
     control_note(progress.draft, false);
     assert(progress.paused && worker && !atomic_load(&worker->cancelled));
+    assert(!strcmp(reason, "note-awaiting-reply") && !progress.failed);
     respond(NULL);
     poll_note();
     assert(!note_active && !allocated && !strcmp(note_current(&drafts)->text, "1"));
+
+    start();
+    segment(1);
+    segment(2);
+    handle_recording((recording_result_t){0});
+    now += NOTE_DRAIN_US;
+    poll_note();
+    portal = true;
+    respond(NULL);
+    poll_note();
+    assert(!worker && allocated == 1 && progress.paused && progress.converted == 1);
+    portal = false;
+    online = false;
+    poll_note();
+    assert(!worker && allocated == 1);
+    online = true;
+    drain(2, 2);
+    assert(!strcmp(note_current(&drafts)->text, "1\n2"));
 
     start();
     busy = true;
@@ -200,8 +221,15 @@ int main(void)
     now += NOTE_DRAIN_US;
     poll_note();
     assert(note_active && progress.paused && allocated == 1 && !worker);
+    assert(!strcmp(reason, "note-upload-delayed"));
     busy = false;
+    portal = true;
     control_note(progress.draft, false);
+    poll_note();
+    assert(progress.paused && !worker && allocated == 1);
+    portal = false;
+    poll_note();
+    assert(!progress.paused && worker);
     drain(1, 1);
 
     start();

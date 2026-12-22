@@ -383,6 +383,12 @@ static void info(void)
     char ip[16];
     if (board_wifi_ip(ip, sizeof(ip))) cJSON_AddStringToObject(frame, "wifiIp", ip);
     cJSON_AddNumberToObject(frame, "knownNetworks", board_wifi_known_count());
+    cJSON_AddNumberToObject(frame, "internalFree", heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    cJSON_AddNumberToObject(frame, "dmaLargest", heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA));
+    cJSON_AddNumberToObject(frame, "notePending", note_count(&note_buffer));
+    cJSON_AddBoolToObject(frame, "notePaused", note_upload.progress.paused);
+    cJSON_AddBoolToObject(frame, "unsaved", capture_active || note_active || studio_transcript_pending ||
+        draft[0] || receipt_seq || (screen_ready && board_screen_has_unsaved_text()));
 #endif
     write_frame(frame);
 }
@@ -627,7 +633,9 @@ static void retry_session(const char *id)
 
 static bool wifi_setup_busy(void)
 {
-    return capture_active || note_active || studio_transcript_pending || pairing_active();
+    // A paused note needs Wi-Fi setup to recover. Restart and OTA guards stay stricter.
+    return capture_active || (note_active && !note_upload.progress.paused) ||
+        studio_transcript_pending || pairing_active();
 }
 
 // Check before issuing a pairing code and again before writing a returned profile.
@@ -1023,7 +1031,7 @@ static void command(const char *line)
 #if CONFIG_MAGEAI_OTA_UPDATES
     } else if (!strcmp(line, "ota-check") || !strcmp(line, "ota-install")) {
         const bool install = !strcmp(line, "ota-install");
-        if (wifi_setup_busy() || (install && !screen_ready) || board_wifi_setup_active() ||
+        if (note_active || wifi_setup_busy() || (install && !screen_ready) || board_wifi_setup_active() ||
             (waiting_for && (waiting_mutation || waiting_transcript)) ||
             deferred_wifi_command || deferred_wifi_choice[0]) {
             status("busy", NULL);
@@ -1997,7 +2005,7 @@ static void report_note(void)
     note_progress_t *p = &note_upload.progress;
     p->pending = note_count(&note_buffer);
     p->waiting_reply = p->paused && note_upload.in_flight;
-    p->failed = p->pending && (p->paused || note_upload.failures) ? 1 : 0;
+    p->failed = p->pending && !p->waiting_reply && (p->paused || note_upload.failures) ? 1 : 0;
     if (memcmp(p, &note_upload.reported, sizeof(*p))) {
         note_upload.reported = *p;
         board_screen_note_progress(*p);
@@ -2037,7 +2045,7 @@ static void control_note(unsigned id, bool discard)
     if (!note_active || capture_active || !id || id != note_upload.progress.draft ||
         !note_upload.progress.paused || note_upload.aborting) return;
     if (!discard) {
-        if (!note_upload.progress.can_retry || note_upload.in_flight) return;
+        if (!note_upload.progress.can_retry || note_upload.in_flight || board_wifi_setup_active()) return;
         if (!board_studio_voice_configured()) pause_note("device-unauthorized", false);
         else if (!board_wifi_online()) pause_note("wifi-offline", true);
         else resume_note();
@@ -2127,14 +2135,22 @@ static void poll_note(void)
     }
     const bool online = board_wifi_online();
     report_note();
+    // A late reply can advance the queue while the portal has only a trial IP.
+    if (board_wifi_setup_active()) {
+        if (!note_upload.progress.paused) pause_note("note-timeout", true);
+        note_upload.resume_on_connect = note_upload.progress.can_retry;
+        return;
+    }
     if (note_upload.progress.paused) {
-        if (!capture_active && note_upload.resume_on_connect && online && !note_upload.in_flight &&
+        if (!online && note_upload.progress.can_retry) note_upload.resume_on_connect = true;
+        if (!capture_active && online && note_upload.resume_on_connect && !note_upload.in_flight &&
             board_studio_voice_configured()) resume_note();
         else return;
     }
     if (head && !capture_active && now >= note_upload.drain_until_us) {
         // Do not cancel a valid late reply. It can still complete this exact job.
-        pause_note("note-timeout", true);
+        pause_note(!online ? "note-timeout" : note_upload.in_flight ?
+            "note-awaiting-reply" : "note-upload-delayed", true);
         return;
     }
     if (head && online && !note_upload.in_flight && now >= note_upload.retry_us) {

@@ -5,6 +5,7 @@
 #include <string.h>
 #include "mageai_pairing.h"
 #include "note_drafts.h"
+#include "es3c40p_voice.h"
 typedef int esp_err_t;
 enum { ESP_OK, ESP_ERR_INVALID_STATE };
 static bool screen_ready = true, capture_active, note_active, studio_transcript_pending, waiting_wifi_poll, online_pairing;
@@ -13,6 +14,7 @@ static char pairing_id[25], pairing_code[7], draft[64], deferred_wifi_choice[32]
 static const char *deferred_wifi_command, *choice_entry;
 static int pairing_started, pairing_attempts, waiting_for, receipt_seq, state_label = 1;
 static note_book_t notes;
+static struct { note_progress_t progress; } note_upload;
 static int restarts, stores, starts, store_error, checks, installs;
 static const char *last, *reason;
 static void status(const char *state, const char *detail) {last = state; reason = detail;}
@@ -121,6 +123,12 @@ int main(void)
     command("wifi-setup");
     assert(!scans && !setups && !deferred_wifi_command);
     waiting_for = waiting_wifi_poll = 0;
+    note_upload.progress.paused = true;
+    blocked();
+    command("wifi-device-scan");
+    command("wifi-setup");
+    assert(scans == 1 && setups == 1);
+    scans = setups = 0;
     note_active = false;
     command("wifi-device-scan");
     command("wifi-setup");

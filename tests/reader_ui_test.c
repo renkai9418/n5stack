@@ -41,7 +41,7 @@ static void *test_allocations[3];
 static size_t pools;
 #include "reader_ui.inc"
 
-static uint16_t pixels[SCREEN_W * SCREEN_H];
+_Alignas(LV_DRAW_BUF_ALIGN) static uint16_t pixels[SCREEN_W * SCREEN_H];
 
 static void flush(lv_display_t *display, const lv_area_t *area, uint8_t *bytes)
 {
