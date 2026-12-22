@@ -196,23 +196,25 @@ int main(void)
     poll_note();
     assert(!note_active && !allocated && !strcmp(note_current(&drafts)->text, "1"));
 
+    // Reproduce the Y2 queue with nine segments and a late first reply during setup.
     start();
-    segment(1);
-    segment(2);
+    for (unsigned i = 1; i <= 9; ++i) segment(i);
     handle_recording((recording_result_t){0});
     now += NOTE_DRAIN_US;
     poll_note();
+    assert(progress.waiting_reply && progress.pending == 9 && !progress.converted && uploads == 1);
     portal = true;
     respond(NULL);
     poll_note();
-    assert(!worker && allocated == 1 && progress.paused && progress.converted == 1);
+    assert(!worker && allocated == 8 && progress.paused && progress.converted == 1);
+    assert(!progress.waiting_reply && progress.pending == 8 && uploads == 1);
     portal = false;
     online = false;
     poll_note();
-    assert(!worker && allocated == 1);
+    assert(!worker && allocated == 8);
     online = true;
-    drain(2, 2);
-    assert(!strcmp(note_current(&drafts)->text, "1\n2"));
+    drain(2, 9);
+    assert(uploads == 9 && !strcmp(note_current(&drafts)->text, "1\n2\n3\n4\n5\n6\n7\n8\n9"));
 
     start();
     busy = true;
