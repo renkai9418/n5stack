@@ -23,7 +23,7 @@ static inline unsigned board_note_encoded_samples(unsigned samples)
 }
 
 typedef struct {
-    unsigned draft, converted, empty, silent, pending, failed;
+    unsigned draft, converted, empty, silent, punctuation, pending, failed;
     bool paused, can_retry, waiting_reply;
 } note_progress_t;
 

@@ -88,6 +88,19 @@ static void respond(const char *error)
     cJSON_Delete(result.data);
 }
 
+static void transcript(const char *text)
+{
+    assert(worker && pending);
+    studio_result_t result = {.kind = STUDIO_NOTE, .note_job = pending, .data = cJSON_CreateObject()};
+    cJSON_AddStringToObject(result.data, "transcript", text);
+    board_voice_stream_release(worker);
+    worker = NULL;
+    pending = 0;
+    note_result(&result);
+    note_result(&result);
+    cJSON_Delete(result.data);
+}
+
 static void segment(unsigned number)
 {
     board_voice_stream_t *s = board_note_stream_create();
@@ -304,6 +317,29 @@ int main(void)
     handle_recording((recording_result_t){0});
     assert(!note_active && !allocated && progress.empty == 1 && progress.converted == 2);
     assert(!strcmp(note_current(&drafts)->text, "1\n3") && !strcmp(reason, "note-empty-segment"));
+
+    start();
+    segment(1); transcript("。");
+    assert(!drafts.count && !note_upload.bytes);
+    segment(2); transcript("测测输音。");
+    segment(3); transcript("中文测试录音。");
+    segment(4); transcript(".");
+    handle_recording((recording_result_t){0});
+    assert(!note_active && !allocated && progress.punctuation == 2 && progress.converted == 2);
+    assert(!progress.silent && !progress.empty && !strcmp(last, "note-complete"));
+    assert(!strcmp(note_current(&drafts)->text, "测测输音。\n中文测试录音。"));
+    assert(note_upload.bytes == 37);
+
+    start();
+    segment(1); transcript(" \t… …！？　。\n");
+    segment(2); transcript("...");
+    handle_recording((recording_result_t){0});
+    assert(!note_active && !allocated && progress.punctuation == 2 && !drafts.count);
+    assert(!note_punctuation_only("3.14"));
+    assert(!note_punctuation_only("C++"));
+    assert(!note_punctuation_only("…对。"));
+    assert(!note_punctuation_only("OK?"));
+    assert(!note_punctuation_only("👍"));
 
     // The proxy reports decoded samples on new installations. A short
     // response can never consume the head, even if it carries text.

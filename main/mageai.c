@@ -2059,6 +2059,35 @@ static void control_note(unsigned id, bool discard)
     strlcpy(note_error, "note-discarded", sizeof(note_error));
 }
 
+static const char *note_skip_spaces(const char *text)
+{
+    text += strspn(text, " \t\r\n");
+    while (!strncmp(text, "　", 3)) {
+        text += 3;
+        text += strspn(text, " \t\r\n");
+    }
+    return text;
+}
+
+// A recognizer can emit just a sentence stop for an otherwise blank segment.
+static bool note_punctuation_only(const char *text)
+{
+    static const char *const marks[] = {"。", "，", "、", "！", "？", "；", "：", "…", NULL};
+    text = note_skip_spaces(text);
+    if (!*text) return false;
+    while (*text) {
+        if (strchr(".,!?;:", *text)) ++text;
+        else {
+            const char *const *mark = marks;
+            while (*mark && strncmp(text, *mark, strlen(*mark))) ++mark;
+            if (!*mark) return false;
+            text += strlen(*mark);
+        }
+        text = note_skip_spaces(text);
+    }
+    return true;
+}
+
 // Only the FIFO head can update this draft. Retries get fresh job IDs; late
 // callbacks (including successful replies after discard) cannot append twice.
 static void note_result(const studio_result_t *result)
@@ -2074,7 +2103,9 @@ static void note_result(const studio_result_t *result)
         pause_note("voice-response-interrupted", true);
         return;
     }
-    if (text && text[strspn(text, " \t\r\n")]) {
+    if (text && note_punctuation_only(text)) {
+        note_upload.progress.punctuation++;
+    } else if (text && *note_skip_spaces(text)) {
         if (!board_screen_note_append(text)) {
             pause_note("note-space", false);
             return;
@@ -2233,13 +2264,14 @@ static void speech_metrics(const studio_result_t *result, const char *type)
     if (result->kind == STUDIO_NOTE && result->note_job == note_upload.in_flight) {
         const note_progress_t *p = &note_upload.progress;
         cJSON_AddNumberToObject(frame, "draft", p->draft);
-        cJSON_AddNumberToObject(frame, "segment", p->converted + p->empty + p->silent + 1);
+        cJSON_AddNumberToObject(frame, "segment", p->converted + p->empty + p->silent + p->punctuation + 1);
         cJSON_AddNumberToObject(frame, "job", result->note_job);
         cJSON_AddNumberToObject(frame, "samples", result->samples);
         cJSON_AddNumberToObject(frame, "encodedSamples", result->encoded_samples);
         cJSON_AddNumberToObject(frame, "queuedSegments", note_count(&note_buffer));
         cJSON_AddNumberToObject(frame, "emptyBefore", p->empty);
         cJSON_AddNumberToObject(frame, "silentBefore", p->silent);
+        cJSON_AddNumberToObject(frame, "punctuationBefore", p->punctuation);
         const cJSON *decoded = cJSON_GetObjectItemCaseSensitive(result->data, "audioSamples");
         if (cJSON_IsNumber(decoded)) cJSON_AddNumberToObject(frame, "decodedSamples", decoded->valuedouble);
         cJSON_AddNumberToObject(frame, "bytesBefore", note_upload.bytes);

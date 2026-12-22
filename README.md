@@ -201,7 +201,7 @@ Y2 和 ES3C40P 的消息预览、展开及历史共用 Markdown 排版，支持�
 
 使用设备屏幕上的配对码绑定工作站后，Studio 自动开通转写。录音时通过 Wi-Fi 上传 Opus 帧，由服务器上的常驻 SenseVoice 模型识别。会话详情按住录音、松手显示草稿，会话查询和提交使用现有 Codex 中继连接。
 
-「语音速记」点一次开始录音，再点一次结束。设备将音频分为约 6 秒一段，录制时就开始上传，识别结果按顺序追加到草稿。单次录音最多 60 分钟，每份文字草稿最多 64 KiB。实际可录时长还取决于文字量和网络状况。
+「语音速记」点一次开始录音，再点一次结束。设备将音频分为约 6 秒一段，录制时就开始上传，识别结果按顺序追加到草稿。仅含常见中英文句读标点的分段会跳过，不占用草稿位置，正文内的标点保留。单次录音最多 60 分钟，每份文字草稿最多 64 KiB。实际可录时长还取决于文字量和网络状况。
 
 开始速记需要联网。遇到上传积压或断网，设备在 PSRAM 中暂存最多 16 段（含采集和上传中的分段，约 1.05 MiB）。分配时预留 512 KiB，内存不足或缓存满会提前停止采集。非空短尾段补足编码帧，零采样不送识别。录音时只显示最新一段文字，结束后可滚动、翻页查看整份草稿。
 
@@ -209,7 +209,7 @@ Y2 和 ES3C40P 的消息预览、展开及历史共用 Markdown 排版，支持�
 
 串口 `info` 中的 `notePending` 和 `notePaused` 分别表示待转写段数和暂停状态，`unsaved` 提示是否有待处理的录音、草稿或回执。刷机前请先处理这些内容。`internalFree` 和 `dmaLargest` 分别给出可用片内内存和最大的连续 DMA 内存块，单位为字节。
 
-串口 `studio-note-metrics` 包含草稿号 `draft`、段号 `segment`、任务号 `job`、真实采样 `samples`、编码采样 `encodedSamples`、新版 Studio 返回的解码采样 `decodedSamples`、队列深度 `queuedSegments`、此前空段及静音段数 `emptyBefore`、`silentBefore`、此前累计字节 `bytesBefore` 和本段返回字节 `segmentBytes`。诊断帧不含音频或正文。`attempts`、`httpStatus` 和 `responseMs` 可用于检查重试和响应。普通语音另看 `studio-voice-metrics` 和 `studio-voice-failure`。
+串口 `studio-note-metrics` 包含草稿号 `draft`、段号 `segment`、任务号 `job`、真实采样 `samples`、编码采样 `encodedSamples`、新版 Studio 返回的解码采样 `decodedSamples`、队列深度 `queuedSegments`、此前空段、静音段和纯标点段数 `emptyBefore`、`silentBefore`、`punctuationBefore`、此前累计字节 `bytesBefore` 和本段返回字节 `segmentBytes`。诊断帧不含音频或正文。`attempts`、`httpStatus` 和 `responseMs` 可用于检查重试和响应。普通语音另看 `studio-voice-metrics` 和 `studio-voice-failure`。
 
 两款设备均可在无卡时暂存最多 5 份速记。点「新录」继续录音，在「更多」中切换或丢弃草稿。满 5 份后需先保存或丢弃一份，不自动覆盖。丢弃需二次确认，息屏后需要重新确认。ES3C40P 插入 microSD 卡后可将草稿保存为 `MageAI-Notes` 目录中的 UTF-8 文本，并断网查看或删除历史。义星 Y2 仅支持临时草稿。语音速记可在工作站退出时使用。
 
