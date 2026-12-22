@@ -53,7 +53,7 @@ def transcribe(device, port, resume=False):
 
         job = index = 0
         encoded = bytearray()
-        next_get = next_ping = 0
+        next_get = 0
         replied = 0
         expect("ping", "pong")
         try:
@@ -67,19 +67,23 @@ def transcribe(device, port, resume=False):
             waiting = not resume
             next_ping = last_seen + 2
             while time.monotonic() < until:
-                if time.monotonic() - last_seen > 8:
+                # Small status replies can arrive in bursts on an idle USB port.
+                if time.monotonic() - last_seen > (60 if waiting else 12):
                     raise RuntimeError("Lost USB connection")
                 if time.monotonic() >= next_ping:
                     # USB presence can flap even while the serial port stays open.
                     # Refresh only before the first note, never during a retry.
                     send("qa-note-arm" if waiting else "ping")
+                    if waiting:
+                        send("info")
                     next_ping = time.monotonic() + 2
                 if time.monotonic() >= next_get:
                     send(f"qa-note-get {job} {index}")
                     next_get = time.monotonic() + 0.45
                 msg = read()
                 status = msg.get("status", "")
-                if status.startswith("note-") or msg.get("type") == "qa-note-opus":
+                if (status.startswith("note-") or msg.get("type") == "qa-note-opus"
+                        or (msg.get("type") == "info" and msg.get("notePending"))):
                     waiting = False
                 if status == "qa-note-ready" or (not waiting and msg):
                     last_seen = time.monotonic()
