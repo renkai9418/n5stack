@@ -12,6 +12,36 @@ import provision_relay
 import provision_studio
 import provision_wifi
 import usb_bridge
+import usb_note_qa
+
+
+class USBNoteTest(unittest.TestCase):
+    def test_one_local_note_and_resume(self):
+        frames = [dict(type="qa-note-opus", job=7, index=i, samples=4640, frames=5, data="YQ==")
+                  for i in range(5)]
+        for resume, samples in ((False, 4640), (True, 4640), (False, 4639)):
+            with self.subTest(resume=resume, samples=samples), \
+                    patch.object(usb_note_qa, "open_console") as port, \
+                    patch.object(usb_note_qa, "read_frame") as read, \
+                    patch.object(usb_note_qa, "local_request") as request:
+                start = [] if resume else [dict(status="qa-note-ready")]
+                read.side_effect = [dict(status="pong"), *start, frames[0], frames[0],
+                                    *frames[1:], dict(status="note-complete")]
+                request.side_effect = [dict(ready=True), dict(audioSamples=samples, transcript="好。",
+                                       speechResult="text", inferenceMs=3, decodeMs=1)]
+                if samples == 4640:
+                    self.assertTrue(usb_note_qa.transcribe("fake", 16884, resume))
+                else:
+                    with self.assertRaises(ValueError):
+                        usb_note_qa.transcribe("fake", 16884, resume)
+                self.assertEqual(request.call_args.args, (16884, "/transcribe",
+                                 b"\x00\x01a" * 5 + b"\x00\x00\x00\x00\x12\x20"))
+                commands = [call.args[0] for call in port.return_value.__enter__.return_value.write.call_args_list]
+                self.assertEqual(b"qa-note-arm\n" in commands, not resume)
+                replies = [json.loads(c.split(b" ", 1)[1]) for c in commands if c.startswith(b"qa-note-reply ")]
+                self.assertEqual([r["job"] for r in replies], [7] if samples == 4640 else [])
+                if not resume:
+                    self.assertEqual(commands[-1], b"qa-note-off\n")
 
 
 class USBBridgeTest(unittest.TestCase):

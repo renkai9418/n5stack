@@ -53,8 +53,17 @@ static int64_t esp_timer_get_time(void) { return now; }
 #define heap_caps_calloc(n, bytes, flags) (++allocated, calloc(n, bytes))
 static void free_stream(void *p) { assert(allocated); --allocated; free(p); }
 #define free(p) free_stream(p)
+#define MAGEAI_USB_NOTE_QA 1
 #include "note_upload.inc"
 #undef free
+static bool connected;
+static unsigned packets;
+static unsigned char audio_base64[1025];
+#define usb_serial_jtag_is_connected() connected
+#define mbedtls_base64_encode(out, limit, n, data, bytes) (*(n) = 0, 0)
+#define speech_metrics(result, kind) ((void)0)
+static void write_frame(cJSON *frame) { packets++; cJSON_Delete(frame); }
+#include "usb_note_qa.inc"
 
 static void start(void)
 {
@@ -145,6 +154,39 @@ static void drain(unsigned first, unsigned end)
 
 int main(void)
 {
+    connected = true;
+    local_note_command("qa-note-arm");
+    assert(local_note_until > now);
+    start();
+    local_note = true;
+    segment(4);
+    atomic_store(&note_head(&note_buffer)->published, 7);
+    handle_recording((recording_result_t){0});
+    connected = false;
+    local_note_command("qa-note-get 0 0");
+    assert(!worker && !packets && !note_upload.in_flight);
+    connected = true;
+    local_note_command("qa-note-get 0 0");
+    assert(note_upload.in_flight == 1 && packets == 6);
+    local_note_command("qa-note-get 2 6");
+    assert(packets == 6);
+    local_note_command("qa-note-get 1 6");
+    assert(packets == 7);
+    local_note_command("qa-note-reply {\"job\":1,\"audioSamples\":42,\"transcript\":\"wrong\"}");
+    assert(note_upload.in_flight && !worker);
+    now += NOTE_DRAIN_US;
+    poll_note();
+    assert(progress.paused && !note_upload.in_flight && !uploads);
+    resume_note();
+    local_note_command("qa-note-get 0 0");
+    local_note_command("qa-note-reply {\"job\":1,\"audioSamples\":96320,\"transcript\":\"stale\"}");
+    assert(note_upload.in_flight == 2);
+    const char *reply = "qa-note-reply {\"job\":2,\"audioSamples\":96320,\"transcript\":\"local\"}";
+    local_note_command(reply);
+    local_note_command(reply);
+    poll_note();
+    assert(!note_active && !local_note && !uploads && !strcmp(note_current(&drafts)->text, "local"));
+    puts("PASS USB note opt-in, disconnect, replay, sample count, timeout, no cloud fallback");
     note_boundary_t boundary = {0};
     int16_t speech[960], quiet[960] = {0};
     for (unsigned i = 0; i < 960; ++i) speech[i] = i % 2 ? 900 : -900;

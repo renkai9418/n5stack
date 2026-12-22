@@ -24,6 +24,10 @@ endif()
 idf_component_register(SRCS ${sources} INCLUDE_DIRS "." REQUIRES ${dependencies} PRIV_REQUIRES esp_adc esp_pm app_update
     ${app_import_page})
 
+if(MAGEAI_USB_NOTE_QA AND CONFIG_MAGEAI_YIXING_Y2 AND CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE MAGEAI_USB_NOTE_QA=1)
+endif()
+
 if(CONFIG_MAGEAI_DISPLAY_BOARD)
     target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=lwip_connect")
 endif()

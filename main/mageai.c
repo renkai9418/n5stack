@@ -88,6 +88,11 @@ static bool note_active;
 static char note_error[48];
 static note_buffer_t note_buffer;
 static unsigned next_note_job, next_note_draft;
+#ifdef MAGEAI_USB_NOTE_QA
+static int64_t local_note_until;
+static bool local_note;
+static void local_note_command(const char *line);
+#endif
 static void control_note(unsigned id, bool discard);
 static struct {
     unsigned in_flight;
@@ -1211,6 +1216,10 @@ static void command(const char *line)
                 memset(&note_upload, 0, sizeof(note_upload));
                 if (++next_note_draft == 0) ++next_note_draft;
                 note_upload.progress.draft = next_note_draft;
+#ifdef MAGEAI_USB_NOTE_QA
+                local_note = local_note_until > esp_timer_get_time();
+                local_note_until = 0;
+#endif
                 status("note-recording", NULL);
             } else {
                 status("recording-unavailable", esp_err_to_name(err));
@@ -1441,6 +1450,12 @@ static void finish_usb_request(const char *detail)
 
 static void process_line(const char *line)
 {
+#ifdef MAGEAI_USB_NOTE_QA
+    if (!strncmp(line, "qa-note-", 8)) {
+        local_note_command(line);
+        return;
+    }
+#endif
     if (strncmp(line, FRAME_PREFIX, sizeof(FRAME_PREFIX) - 1) != 0) {
         command(line);
         return;
@@ -2199,6 +2214,9 @@ static void poll_note(void)
     }
     if (!head && !capture_active) {
         note_active = false;
+#ifdef MAGEAI_USB_NOTE_QA
+        local_note = false;
+#endif
         report_note();
         if (!note_error[0] && note_upload.progress.empty) strlcpy(note_error, "note-empty-segment", sizeof(note_error));
         status(note_error[0] ? "note-interrupted" : "note-complete", note_error[0] ? note_error : NULL);
@@ -2223,6 +2241,9 @@ static void poll_note(void)
         else return;
     }
     if (head && !capture_active && now >= note_upload.drain_until_us) {
+#ifdef MAGEAI_USB_NOTE_QA
+        if (local_note) note_upload.in_flight = 0;
+#endif
         // Do not cancel a valid late reply. It can still complete this exact job.
         pause_note(!online ? "note-timeout" : note_upload.in_flight ?
             "note-awaiting-reply" : "note-upload-delayed", true);
@@ -2233,6 +2254,10 @@ static void poll_note(void)
             pause_note("device-unauthorized", false);
             return;
         }
+#ifdef MAGEAI_USB_NOTE_QA
+        // Never send a USB test recording to the configured cloud endpoint.
+        if (local_note) return;
+#endif
         if (++next_note_job == 0) ++next_note_job;
         if (board_studio_transcribe_note(head, next_note_job)) note_upload.in_flight = next_note_job;
         else note_upload.retry_us = now + 250000;
@@ -2341,6 +2366,10 @@ static void speech_metrics(const studio_result_t *result, const char *type)
         cJSON_AddNumberToObject(frame, "responseMs", (result->received_us - result->upload_end_us) / 1000.0);
     write_frame(frame);
 }
+
+#ifdef MAGEAI_USB_NOTE_QA
+#include "usb_note_qa.inc"
+#endif
 
 static void poll_studio(void)
 {
@@ -2531,6 +2560,10 @@ void app_main(void)
 #endif
         poll_wifi();
         poll_studio();
+#ifdef MAGEAI_USB_NOTE_QA
+        if (local_note_until && (esp_timer_get_time() >= local_note_until || !usb_serial_jtag_is_connected()))
+            local_note_command("qa-note-off");
+#endif
         poll_note_trace();
         poll_note();
         board_app_import_poll();

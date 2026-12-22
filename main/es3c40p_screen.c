@@ -461,6 +461,9 @@ static note_book_t notes;
 static lv_obj_t *note_switch_button, *note_menu, *note_more, *note_heading;
 static bool note_menu_open, note_discard_armed;
 static note_progress_t note_progress;
+#ifdef MAGEAI_USB_NOTE_QA
+static bool usb_note_ready;
+#endif
 static bool studio_note_recording, studio_note_finalizing;
 static bool note_buffering, note_buffer_full;
 #if CONFIG_MAGEAI_ES3C40P
@@ -576,7 +579,11 @@ static void refresh_studio_voice(void)
             notes.selected + 1, notes.count, draft->page + 1, pages, draft->characters);
     }
     lv_obj_set_flag(note_heading, LV_OBJ_FLAG_HIDDEN, !active && !has_text);
-    const char *message = waiting_reply ? "等待转写结果，重启后清除" :
+    const char *message =
+#ifdef MAGEAI_USB_NOTE_QA
+        usb_note_ready && !paused ? "USB 本地转写" :
+#endif
+        waiting_reply ? "等待转写结果，重启后清除" :
         paused ? (note_progress.can_retry ? "待补传，重启后清除" : "补传受阻，重启后清除") :
         note_buffer_full ? "缓存已满，录音已停止。正在处理余下录音。" :
         note_buffering && studio_note_finalizing ? "录音已停止，等待补传。" :
@@ -5085,6 +5092,15 @@ static const char *voice_error_message(const char *detail)
 void board_screen_status(const char *status, const char *detail)
 {
     if (!state_label || !lvgl_port_lock(0)) return;
+#ifdef MAGEAI_USB_NOTE_QA
+    if (!strcmp(status, "qa-note-ready") || !strcmp(status, "qa-note-off")) {
+        usb_note_ready = !strcmp(status, "qa-note-ready");
+        refresh_studio_voice();
+        lvgl_port_unlock();
+        return;
+    }
+    if (!strcmp(status, "note-complete") || !strcmp(status, "note-interrupted")) usb_note_ready = false;
+#endif
     if (detail && !strcmp(detail, "unsaved-text") &&
         (!strcmp(status, "busy") || !strcmp(status, "pair-busy") || !strcmp(status, "wifi-error") ||
          !strcmp(status, "studio-config-error") || !strcmp(status, "relay-config-error"))) {
