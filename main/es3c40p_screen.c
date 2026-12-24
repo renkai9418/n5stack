@@ -1213,6 +1213,16 @@ static void stop_agent_refresh(bool success)
     }
 }
 
+static bool checking_workstation(void)
+{
+#if CONFIG_MAGEAI_YIXING_Y2
+    return wifi_online && workstation_bound && !workstation_reachable &&
+        (agent_refreshing || page_sync.in_flight || board_screen_page_retrying());
+#else
+    return false;
+#endif
+}
+
 static void refresh_agent_chrome(void)
 {
     const bool chat = visible_view == VIEW_HISTORY;
@@ -1226,12 +1236,13 @@ static void refresh_agent_chrome(void)
     lv_obj_set_flag(chat_state, LV_OBJ_FLAG_HIDDEN, !chat);
     lv_obj_set_flag(agent_connection, LV_OBJ_FLAG_HIDDEN, chat);
     lv_obj_set_flag(agent_sync, LV_OBJ_FLAG_HIDDEN, chat);
-    lv_obj_set_flag(agent_pair, LV_OBJ_FLAG_HIDDEN, chat || !wifi_online || workstation_reachable);
+    const bool checking = checking_workstation();
+    lv_obj_set_flag(agent_pair, LV_OBJ_FLAG_HIDDEN, chat || !wifi_online || workstation_reachable || checking);
     lv_obj_t *pair_label = lv_obj_get_child(agent_pair, 0);
     const char *pair_text = tr(workstation_bound ? "重新配对" : "绑定工作站");
     if (strcmp(lv_label_get_text(pair_label), pair_text)) lv_label_set_text_static(pair_label, pair_text);
     const char *state = tr(workstation_bound ?
-        (workstation_reachable ? "在线" : "离线") : "尚未绑定");
+        (workstation_reachable ? "在线" : checking ? "同步中" : "离线") : "尚未绑定");
     if (workstation_status) {
         lv_label_set_text_static(workstation_status, state);
     }
@@ -1585,13 +1596,13 @@ static void reset_page_sync(bool requested, bool same_page)
 static void finish_page_sync(y2_page_observation_t result, unsigned periodic_s)
 {
     const int64_t now = esp_timer_get_time();
-    const bool scheduled = y2_page_complete(&page_sync, now, result, periodic_s);
-    atomic_store(&page_retrying, scheduled && page_sync.retries != 0);
+    const bool periodic_only = page_sync.periodic_only;
+    const bool within_budget = y2_page_complete(&page_sync, now, result, periodic_s);
+    atomic_store(&page_retrying, page_sync.retries != 0);
     const unsigned ms = (unsigned)(page_sync.due_us / 1000);
     atomic_store(&page_due_ms, page_sync.due_us ? (ms ? ms : 1) : 0);
-    if (!scheduled) {
+    if (!within_budget && (!periodic_only || !periodic_s)) {
         show_toast("数据未更新", page_sync.last_ok_us ? "已保留上次内容，请稍后重试。" : "请稍后重试。", WARN_SOFT);
-        page_sync.retries = 0;
     }
 }
 
@@ -1725,7 +1736,7 @@ const char *board_screen_take_page_sync(bool host)
     const int64_t now = esp_timer_get_time();
     const bool fresh = screen_awake && atomic_exchange(&page_sync_pending, false);
     if (screen_awake && (fresh || (page_sync.due_us && now >= page_sync.due_us))) {
-        if (fresh || !page_sync.retries) y2_page_begin(&page_sync, now);
+        if (fresh || (!page_sync.retries && !page_sync.periodic_only)) y2_page_begin(&page_sync, now);
         page_sync.due_us = 0;
         atomic_store(&page_due_ms, 0);
         switch (shell_page) {
@@ -1745,7 +1756,10 @@ const char *board_screen_take_page_sync(bool host)
         default:
             break;
         }
-        if (action) dispatch_generation = atomic_load(&page_generation);
+        if (action) {
+            dispatch_generation = atomic_load(&page_generation);
+            page_sync.in_flight = true;
+        }
     }
     lvgl_port_unlock();
     return action;
@@ -1756,6 +1770,7 @@ void board_screen_page_sync_missed(void)
     if (display_handle && lvgl_port_lock(0)) {
         if (screen_awake && dispatch_generation == atomic_load(&page_generation)) {
             finish_page_sync((y2_page_observation_t){.pending = true}, 0);
+            refresh_agent_chrome();
         }
         lvgl_port_unlock();
     }
@@ -4960,6 +4975,9 @@ static void finish_view(const char *detail)
 void board_screen_wifi_setup(const char *ssid, const char *password)
 {
     if (!state_label || !lvgl_port_lock(0)) return;
+    // Starting the temporary AP bypasses the normal wifi-offline event.
+    wifi_online = workstation_reachable = false;
+    update_network_labels();
     if (wifi_setup_panel) lv_obj_delete(wifi_setup_panel);
     wifi_setup_panel = lv_obj_create(lv_screen_active());
     lv_obj_remove_style_all(wifi_setup_panel);
@@ -5113,7 +5131,7 @@ void board_screen_status(const char *status, const char *detail)
         wifi_setup_panel = NULL;
     }
     if (!strcmp(status, "wifi-device-scanning")) {
-        wifi_online = false;
+        wifi_online = workstation_reachable = false;
         update_network_labels();
     } else if (!strcmp(status, "wifi-device-scan-failed")) {
         wifi_device_scanning = false;

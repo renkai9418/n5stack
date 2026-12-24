@@ -7,6 +7,8 @@
 
 #include "es3c40p.h"
 #include "esp_http_server.h"
+#include "esp_rom_crc.h"
+#include "import_gzip.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "mbedtls/base64.h"
@@ -50,20 +52,52 @@ static bool allowed(httpd_req_t *req, bool read_only)
         !strcmp(request_host, host);
 }
 
+static bool accepts_gzip(httpd_req_t *req)
+{
+    char value[128];
+    if (httpd_req_get_hdr_value_str(req, "Accept-Encoding", value, sizeof(value)) != ESP_OK) return false;
+    char *next;
+    for (char *part = strtok_r(value, ",", &next); part; part = strtok_r(NULL, ",", &next)) {
+        part += strspn(part, " \t");
+        // Use identity for weighted preferences, including gzip;q=0.
+        if (!strncasecmp(part, "gzip", 4) && !part[4 + strspn(part + 4, " \t")]) return true;
+    }
+    return false;
+}
+
+static char *render_page(bool gzip, size_t *length)
+{
+    const char *marker = strstr(import_page, SESSION_MARKER);
+    if (!marker || strlen(token) != 8) return NULL;
+    const size_t prefix = marker - import_page;
+    const char *suffix = marker + sizeof(SESSION_MARKER) - 1;
+    const size_t rest = strlen(suffix);
+    *length = gzip ? sizeof(import_gzip) : prefix + 8 + rest;
+    char *html = malloc(*length);
+    if (!html) return NULL;
+    if (gzip) {
+        memcpy(html, import_gzip, *length);
+        memcpy(html + IMPORT_TOKEN_OFFSET, token, 8);
+        uint32_t crc = esp_rom_crc32_le(0, (const uint8_t *)html + IMPORT_TOKEN_OFFSET - prefix, prefix + 8);
+        crc = esp_rom_crc32_le(crc, (const uint8_t *)suffix, rest);
+        memcpy(html + *length - 8, &crc, sizeof(crc));
+    } else {
+        memcpy(html, import_page, prefix);
+        memcpy(html + prefix, token, 8);
+        memcpy(html + prefix + 8, suffix, rest);
+    }
+    return html;
+}
+
 static esp_err_t page(httpd_req_t *req)
 {
     if (!allowed(req, true)) return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, NULL);
-    const char *marker = strstr(import_page, SESSION_MARKER);
-    if (!marker) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, NULL);
-    const size_t prefix = marker - import_page;
-    const char *suffix = marker + sizeof(SESSION_MARKER) - 1;
-    const size_t token_length = strlen(token);
-    const size_t length = prefix + token_length + strlen(suffix);
-    char *html = malloc(length);
+    const bool gzip = accepts_gzip(req);
+    size_t length;
+    char *html = render_page(gzip, &length);
     if (!html) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, NULL);
-    memcpy(html, import_page, prefix);
-    memcpy(html + prefix, token, token_length);
-    memcpy(html + prefix + token_length, suffix, length - prefix - token_length);
+    if (gzip) httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+    httpd_resp_set_hdr(req, "Vary", "Accept-Encoding");
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     httpd_resp_set_hdr(req, "X-MageAI-Import", token);

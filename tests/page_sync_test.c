@@ -22,6 +22,7 @@ typedef unsigned TickType_t, wifi_result_t, board_wifi_network_t;
 enum {SHELL_AGENT, SHELL_USAGE, SHELL_WORKSTATION, SHELL_STORE, SHELL_STUDIO_APP, SHELL_HOME,
       VIEW_HISTORY, VIEW_SESSIONS, VIEW_NONE, FETCH_NONE, FETCH_READY, FETCH_PENDING, WARN_SOFT};
 static unsigned ticks = 5000, last_poll, monitor_started, waiting_for, pairing_started, receipt_checks;
+static bool workstation_reachable, workstation_bound, wifi_online, agent_refreshing;
 static bool screen_awake, showing_history, installed_tab, last_wifi_online, monitor_history;
 static bool configured = true, connected = true, usb_ready, unavailable, workstation_cleared;
 static bool capture_active, studio_transcript_pending, paired, busy_queue;
@@ -83,6 +84,8 @@ static bool request_audio(const char *action, const char *text, void *pcm, size_
     }
     return !busy_queue;
 }
+static bool shown_checking;
+#define refresh_agent_chrome() (shown_checking = checking_workstation())
 #include "page_sync.inc"
 
 static void wake(void)
@@ -101,8 +104,16 @@ static void snapshots(void)
     busy_queue = false;
     monitor_history = false;
     wake();
+    assert(!checking_workstation());
+    wifi_online = true;
+    assert(!checking_workstation());
+    workstation_bound = true;
+    assert(checking_workstation());
     poll_wifi();
-    assert(reads == 1 && pending_matches_view());
+    assert(reads == 1 && pending_matches_view() && checking_workstation());
+    workstation_reachable = true;
+    assert(!checking_workstation());
+    workstation_reachable = false;
     pending_items = cJSON_Parse("[{\"kind\":\"session\",\"state\":\"idle\",\"refreshPending\":true,\"retryAfterMs\":4200}]");
     assert(!finish_page_read(true, "ok"));
     cJSON_Delete(pending_items);
@@ -115,6 +126,7 @@ static void snapshots(void)
     poll_wifi();
     assert(reads == 2);
     assert(finish_page_read(true, "ok"));
+    assert(!checking_workstation());
     int64_t ok = page_sync.last_ok_us;
     waiting_for = 0;
     ticks += 29999;
@@ -128,6 +140,7 @@ static void snapshots(void)
     for (int i = 0; i < 3; ++i) {
         assert(!finish_page_read(false, "timeout"));
         waiting_for = 0;
+        assert(checking_workstation());
         ticks += delays[i] - 1;
         poll_wifi();
         assert(reads == 3 + i);
@@ -137,16 +150,63 @@ static void snapshots(void)
     }
     unsigned before = warnings;
     assert(!finish_page_read(false, "timeout"));
+    assert(!checking_workstation());
     assert(!page_sync.due_us && warnings == before + 1 && page_sync.last_ok_us == ok);
     waiting_for = 0;
     ticks += 60000;
     poll_wifi();
     assert(reads == 6);
+    // A reachable workstation can keep returning stale quota while its sessions change.
     wake();
     poll_wifi();
-    assert(reads == 7);
+    pending_items = cJSON_Parse("[{\"kind\":\"agent\",\"stale\":true,\"refreshPending\":true,\"retryAfterMs\":5000},"
+                                "{\"kind\":\"session\",\"state\":\"idle\",\"refreshPending\":false}]");
+    for (int i = 0; i < 3; i++) {
+        assert(waiting_for && !finish_page_read(true, "ok"));
+        waiting_for = 0;
+        ticks += i < 2 ? 5000 : 8000;
+        poll_wifi();
+    }
+    for (int i = 0; i < 2; i++) {
+        assert(waiting_for && !finish_page_read(true, "ok"));
+        waiting_for = 0;
+        assert(!board_screen_page_retrying() && page_sync.last_ok_us == ok);
+        ticks += 29999;
+        poll_wifi();
+        assert(!waiting_for);
+        ticks++;
+        poll_wifi();
+        assert(waiting_for && !strcmp(read_action, "list"));
+    }
+    assert(warnings == before + 2);
+    cJSON_Delete(pending_items);
+    pending_items = NULL;
+    assert(finish_page_read(true, "ok") && page_sync.last_ok_us == esp_timer_get_time());
+    waiting_for = 0;
+    // A provider's longer backoff wins. Sleep and revocation still cancel reads.
+    finish_page_sync((y2_page_observation_t){.pending = true, .retry_ms = 45000}, 30);
+    assert(page_sync.due_us == esp_timer_get_time() + 45000000 && !board_screen_page_retrying());
+    screen_awake = false;
+    ticks += 45000;
+    poll_wifi();
+    assert(!waiting_for);
+    unsigned recovered = reads;
+    wake();
+    poll_wifi();
+    assert(reads == recovered + 1);
     assert(!finish_page_read(false, "workstation-unpaired"));
     assert(!pending_matches_view() && !page_sync.due_us);
+    busy_queue = true;
+    waiting_for = 0;
+    wake();
+    poll_wifi();
+    assert(shown_checking);
+    for (int i = 0; i < 3; ++i) {
+        ticks += delays[i];
+        poll_wifi();
+    }
+    assert(!shown_checking);
+    busy_queue = false;
     // A legacy unknown snapshot gets only one conditional retry.
     wake();
     pending_items = cJSON_Parse("[{\"kind\":\"session\",\"state\":\"unknown\"}]");

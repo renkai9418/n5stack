@@ -1989,11 +1989,12 @@ static void poll_wifi(void)
         }
         char ssid[33];
         board_screen_wifi_network(online && board_wifi_ssid(ssid, sizeof(ssid)) ? ssid : NULL);
-        status(online ? "wifi-online" : "wifi-offline",
-            online ? (board_wifi_configured() ? "Wi-Fi 已连接" : "Wi-Fi 已连接 · 等待绑定") : "Wi-Fi 断开 · 正在重连");
 #if CONFIG_MAGEAI_YIXING_Y2
         if (online && board_screen_is_awake()) board_screen_schedule_page_sync();
-#else
+#endif
+        status(online ? "wifi-online" : "wifi-offline",
+            online ? (board_wifi_configured() ? "Wi-Fi 已连接" : "Wi-Fi 已连接 · 等待绑定") : "Wi-Fi 断开 · 正在重连");
+#if !CONFIG_MAGEAI_YIXING_Y2
         if (online && board_wifi_configured() && !waiting_for && !capture_active && !pairing_active()) {
             last_poll = xTaskGetTickCount();
             request_audio(showing_history ? "history" : "list", NULL, NULL, 0, true, NULL);

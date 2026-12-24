@@ -35,3 +35,13 @@ endif()
 if(CONFIG_MAGEAI_OTA_UPDATES)
     target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,-u,mageai_image_board")
 endif()
+
+if(CONFIG_MAGEAI_DISPLAY_BOARD)
+    set(import_header "${CMAKE_CURRENT_BINARY_DIR}/import_gzip.h")
+    add_custom_command(OUTPUT "${import_header}"
+        COMMAND "${PYTHON}" "${CMAKE_CURRENT_SOURCE_DIR}/compress_import.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/app_import.html" "${import_header}"
+        DEPENDS compress_import.py app_import.html VERBATIM)
+    target_sources(${COMPONENT_LIB} PRIVATE "${import_header}")
+    target_include_directories(${COMPONENT_LIB} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+endif()

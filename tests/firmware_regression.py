@@ -1,5 +1,6 @@
 """Compile the current firmware handlers against deterministic host transports."""
 import argparse
+import sys
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
@@ -139,6 +140,7 @@ def main():
              + function(battery, "int board_battery_sample("), [MAIN / "yixing_y2_battery_estimate.c"],
              [(), ("c",), ("p",), ("l",)])
         test("page_sync", function(screen, "bool board_screen_page_retrying(")
+             + function(screen, "static bool checking_workstation(")
              + function(screen, "void board_screen_schedule_page_sync(")
              + function(screen, "static uint32_t screen_tick_ms(")
              + function(screen, "static void reset_page_sync(bool requested, bool same_page)\n{")
@@ -152,11 +154,15 @@ def main():
              + function(app, "static void retry_session(")
              + function(app, "static void poll_wifi("))
         imports = (MAIN / "mageai_app_import.c").read_text()
+        subprocess.run([sys.executable, MAIN / "compress_import.py", MAIN / "app_import.html",
+                        out / "import_gzip.h"], check=True)
+        (out / "import_html.h").write_text("static const char import_page[] = {" +
+            ",".join(map(str, (MAIN / "app_import.html").read_bytes())) + ",0};")
         test("import_network", section(imports, "#define APP_IMPORT_PORT", "extern const char import_page")
              + section(imports, "static httpd_handle_t server;", "static esp_err_t page(")
              + function(imports, "static esp_err_t upload(") + function(imports, "static void clear_usb(")
              + function(imports, "void board_app_import_poll(")
-             + function(imports, "const char *board_app_import_serial("), [MAIN / "app_package.c"])
+             + function(imports, "const char *board_app_import_serial("), [MAIN / "app_package.c", "-lz"])
         test("restart_guard", function(screen, "bool board_screen_has_unsaved_text(void)")
              + function(app, "static void end_pairing(") + function(app, "static bool pairing_active(void)\n{")
              + section(app, "static bool wifi_setup_busy(", "#define SCREEN_CHUNK_BYTES")
