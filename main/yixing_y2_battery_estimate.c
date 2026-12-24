@@ -72,7 +72,7 @@ y2_power_state_t y2_power_state(int charging, int millivolts, bool usb_host)
     const bool external = usb_host || (millivolts >= 4350 && millivolts <= 4550);
     if (external) return charging ? Y2_CHARGING : Y2_USB_IDLE;
     if (charging) return Y2_POWER_UNCONFIRMED;
-    if (millivolts < 2500 || millivolts > 4200) return Y2_POWER_UNKNOWN;
+    if (millivolts < 2500 || millivolts > 4260) return Y2_POWER_UNKNOWN;
     return Y2_ON_BATTERY;
 }
 

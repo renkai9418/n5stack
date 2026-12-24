@@ -191,9 +191,11 @@ static void snapshots(void)
     poll_wifi();
     assert(!waiting_for);
     unsigned recovered = reads;
+    session_retry = (session_retry_t){.delay_s = 30, .next_us = esp_timer_get_time() - 1000, .checking = true};
     wake();
+    assert(!session_retry.next_us && !session_retry.delay_s && !session_retry.checking);
     poll_wifi();
-    assert(reads == recovered + 1);
+    assert(reads == recovered + 1 && shown_checking);
     assert(!finish_page_read(false, "workstation-unpaired"));
     assert(!pending_matches_view() && !page_sync.due_us);
     busy_queue = true;

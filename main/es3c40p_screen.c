@@ -111,6 +111,8 @@ static const struct { uint16_t seconds; const char *name; } idle_choices[] = {
 
 static void close_approval_confirmation(lv_event_t *event);
 static void close_note_confirmation(void);
+static void stop_agent_refresh(bool success);
+static void refresh_agent_chrome(void);
 
 // Draft actions refer to one uninterrupted review, even if the next draft has identical text.
 static unsigned draft_ticket = 1;
@@ -136,6 +138,7 @@ static void set_screen_awake(bool awake)
         close_approval_confirmation(NULL);
         close_note_confirmation();
         invalidate_draft_action();
+        stop_agent_refresh(false);
         lv_timer_pause(refresh);
     }
     const esp_err_t err = esp_lcd_panel_disp_on_off(lcd_panel, awake);
@@ -151,6 +154,7 @@ static void set_screen_awake(bool awake)
 #if CONFIG_MAGEAI_YIXING_Y2
     if (touch_timer) lv_timer_set_period(touch_timer, awake ? 12 : 36);
     reset_page_sync(awake, true);
+    refresh_agent_chrome();
 #endif
 }
 
@@ -421,6 +425,7 @@ static lv_obj_t *state_dot;
 static lv_obj_t *agent_sync;
 static lv_obj_t *agent_sync_icon;
 static bool agent_refreshing;
+static bool auto_refresh_spinning;
 static lv_obj_t *agent_connection;
 static lv_obj_t *agent_pair;
 static lv_obj_t *chat_state;
@@ -698,6 +703,7 @@ static void switch_note(lv_event_t *event)
     note_current(&notes)->page = 0;
     reset_note_controls();
     refresh_studio_voice();
+    lv_obj_scroll_to_y(studio_note_view, 0, LV_ANIM_OFF);
 }
 
 static void refresh_agent_chrome(void);
@@ -1072,7 +1078,7 @@ static void update_battery(lv_timer_t *timer)
     if (percent < 0 && charging) label_text = tr("充电中");
     else if (percent < 0 && sample.power == Y2_USB_IDLE) label_text = "USB";
     else if (sample.low && !sample.usb_host && sample.calibrated && sample.millivolts >= 2500 &&
-             sample.millivolts <= 4200) label_text = tr("电量低");
+             sample.millivolts <= 4260) label_text = tr("电量低");
     else if (percent >= 0) snprintf(text, sizeof(text), "%d%%%s", percent, sample.estimate.held ? "*" : "");
 #else
     const bool charging = false;
@@ -1184,10 +1190,11 @@ static void on_agent_refresh(lv_event_t *event)
     dismiss_toast();
 }
 
-static void start_agent_refresh(void)
+static void start_sync_spin(void)
 {
-    agent_refreshing = true;
+    if (!agent_sync_icon) return;
     lv_obj_set_style_text_color(agent_sync_icon, lv_color_hex(ACCENT), 0);
+    if (lv_anim_get(agent_sync_icon, rotate_refresh_icon)) return;
     lv_anim_t anim;
     lv_anim_init(&anim);
     lv_anim_set_var(&anim, agent_sync_icon);
@@ -1198,19 +1205,34 @@ static void start_agent_refresh(void)
     lv_anim_start(&anim);
 }
 
-static void stop_agent_refresh(bool success)
+static void stop_sync_spin(bool smooth)
 {
-    agent_refreshing = false;
-    disable_control(agent_sync, false);
+    if (!agent_sync_icon) return;
     lv_obj_set_style_text_color(agent_sync_icon, lv_color_hex(DIM), 0);
     lv_anim_t *anim = lv_anim_get(agent_sync_icon, rotate_refresh_icon);
-    if (success && anim) {
+    if (smooth && anim) {
         // Finish the current revolution even for a fast local reply.
         lv_anim_set_repeat_count(anim, 1);
     } else {
         lv_anim_delete(agent_sync_icon, rotate_refresh_icon);
         rotate_refresh_icon(agent_sync_icon, 0);
     }
+}
+
+static void start_agent_refresh(void)
+{
+    auto_refresh_spinning = false;
+    agent_refreshing = true;
+    start_sync_spin();
+}
+
+static void stop_agent_refresh(bool success)
+{
+    const bool was_active = agent_refreshing || auto_refresh_spinning;
+    agent_refreshing = false;
+    auto_refresh_spinning = false;
+    if (agent_sync) disable_control(agent_sync, false);
+    if (was_active) stop_sync_spin(success);
 }
 
 static bool checking_workstation(void)
@@ -1225,8 +1247,18 @@ static bool checking_workstation(void)
 
 static void refresh_agent_chrome(void)
 {
+    if (!agent_back_icon || !agent_sync || !agent_connection || !agent_pair) return;
     const bool chat = visible_view == VIEW_HISTORY;
     if (chat && agent_refreshing) stop_agent_refresh(false);
+#if CONFIG_MAGEAI_YIXING_Y2
+    const bool auto_spin = !chat && !agent_refreshing && screen_awake &&
+        shell_page == SHELL_AGENT && page_sync.in_flight;
+    if (auto_spin != auto_refresh_spinning) {
+        auto_refresh_spinning = auto_spin;
+        if (auto_spin) start_sync_spin();
+        else if (!agent_refreshing) stop_sync_spin(screen_awake && !chat);
+    }
+#endif
     const char *icon = chat ? LV_SYMBOL_LEFT : LV_SYMBOL_HOME;
     if (strcmp(lv_label_get_text(agent_back_icon), icon)) lv_label_set_text_static(agent_back_icon, icon);
     if (!chat && strcmp(lv_label_get_text(chat_title), "Agent Link")) {
@@ -1398,7 +1430,7 @@ static void render_launcher(void)
     lv_obj_t *grid = plain(shell);
     lv_obj_set_size(grid, SCREEN_W, 0);
     lv_obj_set_flex_grow(grid, 1);
-    lv_obj_add_flag(grid, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(grid, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scroll_dir(grid, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(grid, LV_SCROLLBAR_MODE_OFF);
     const int tile_size = SCREEN_W == 240 ? 60 : 76;
@@ -1584,7 +1616,7 @@ static void reset_page_sync(bool requested, bool same_page)
 {
     if (atomic_fetch_add(&page_generation, 1) == UINT_MAX) atomic_store(&page_generation, 1);
     page_sync = (y2_page_sync_t){.last_ok_us = same_page ? page_sync.last_ok_us : 0};
-    session_retry.checking = false;
+    session_retry = (session_retry_t){0};
     atomic_store(&page_due_ms, 0);
     atomic_store(&page_retrying, false);
     atomic_store(&page_sync_pending, requested);
@@ -1759,6 +1791,7 @@ const char *board_screen_take_page_sync(bool host)
         if (action) {
             dispatch_generation = atomic_load(&page_generation);
             page_sync.in_flight = true;
+            refresh_agent_chrome();
         }
     }
     lvgl_port_unlock();
@@ -3242,14 +3275,16 @@ static void show_shell(shell_page_t page)
             studio_note_status = label(content, "", &font_small, DIM);
             label_width(studio_note_status, LV_LABEL_LONG_WRAP);
             studio_note_view = column(content, 0);
+            lv_obj_set_height(studio_note_view, 0);
             lv_obj_set_flex_grow(studio_note_view, 1);
-            lv_obj_add_flag(studio_note_view, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_add_flag(studio_note_view, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
             lv_obj_set_scroll_dir(studio_note_view, LV_DIR_VER);
             studio_note_label = label(studio_note_view, "", &font_body, INK);
             label_width(studio_note_label, LV_LABEL_LONG_WRAP);
             note_menu = column(content, 5);
+            lv_obj_set_height(note_menu, 0);
             lv_obj_set_flex_grow(note_menu, 1);
-            lv_obj_add_flag(note_menu, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_add_flag(note_menu, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
             note_switch_button = shell_button(note_menu, "", PANEL);
             lv_obj_add_event_cb(note_switch_button, switch_note, LV_EVENT_CLICKED, NULL);
 #if CONFIG_MAGEAI_ES3C40P
@@ -4970,6 +5005,9 @@ static void finish_view(const char *detail)
         }
     }
     clear_pending_view();
+#if CONFIG_MAGEAI_YIXING_Y2
+    refresh_agent_chrome();
+#endif
 }
 
 void board_screen_wifi_setup(const char *ssid, const char *password)

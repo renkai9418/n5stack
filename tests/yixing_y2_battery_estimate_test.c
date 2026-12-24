@@ -75,6 +75,8 @@ int main(int argc, char **argv)
     assert(y2_power_state(1, 4451, false) == Y2_CHARGING);
     assert(y2_power_state(0, 4427, false) == Y2_USB_IDLE);
     assert(y2_power_state(0, 4001, false) == Y2_ON_BATTERY);
+    assert(y2_power_state(0, 4235, false) == Y2_ON_BATTERY);
+    assert(y2_power_state(0, 4300, false) == Y2_POWER_UNKNOWN);
     assert(y2_power_state(0, 4650, false) == Y2_POWER_UNKNOWN);
     assert(y2_power_state(-1, 4427, false) == Y2_POWER_UNKNOWN);
     if (argc > 1 && argv[1][0] == 'r') {

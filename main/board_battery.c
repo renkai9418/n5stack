@@ -16,7 +16,9 @@
 #define BATTERY_OFFSET_MV 7
 #define BATTERY_FULL_MV 4160
 // Upper bound for accepting a voltage-based estimate on this Y2 profile.
-#define BATTERY_ESTIMATE_MAX_MV 4200
+// Allow modest headroom above 4200 mV for a freshly charged cell + ADC offset,
+// while staying well below the 4350 mV external-power floor.
+#define BATTERY_ESTIMATE_MAX_MV 4260
 #else
 #define BATTERY_UNIT ADC_UNIT_1
 #define BATTERY_CHANNEL ADC_CHANNEL_8  // GPIO9
@@ -155,7 +157,24 @@ int board_battery_sample(void)
     if (now - last_sample > 2500000LL) y2_filter_battery_adc(-1);
     last_sample = now;
     int raw;
-    const bool valid = adc && adc_oneshot_read(adc, BATTERY_CHANNEL, &raw) == ESP_OK;
+    bool valid = false;
+    if (adc) {
+        // Y2 reads battery voltage on ADC2, which shares arbitration with Wi-Fi.
+        // Retry briefly on transient timeout so a single TX burst does not reset the filter.
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            const int read_err = adc_oneshot_read(adc, BATTERY_CHANNEL, &raw);
+            if (read_err == ESP_OK) {
+                valid = true;
+                break;
+            }
+#ifdef ESP_ERR_TIMEOUT
+            if (read_err != ESP_ERR_TIMEOUT) break;
+            if (attempt < 2) vTaskDelay(1);
+#else
+            break;
+#endif
+        }
+    }
     const int filtered = y2_filter_battery_adc(valid ? raw : -1);
     int pin_mv;
     const bool calibrated = filtered >= 0 && calibration && adc_cali_raw_to_voltage(calibration, filtered, &pin_mv) == ESP_OK;

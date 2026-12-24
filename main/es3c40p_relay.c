@@ -43,6 +43,7 @@ static uint8_t *ws_message;
 static relay_e2ee_t channel;
 static char recent_cell[160];
 static int64_t cell_expires_us;
+static int64_t last_rx_us;
 static bool interruptible_read;
 
 static const char *field(const cJSON *object, const char *name)
@@ -491,13 +492,15 @@ static const char *ensure_connection(void)
     if (separator) *separator = ':';
     strlcpy(recent_cell, cell, sizeof(recent_cell));
     cell_expires_us = esp_timer_get_time() + 120000000;
+    last_rx_us = esp_timer_get_time();
     atomic_store(&connected, true);
     return NULL;
 }
 
-static cJSON *relay_request(const char *path, const void *body, size_t size, const char *content_type,
-    bool mutation, wifi_result_t *result, board_voice_stream_t *stream)
+static cJSON *relay_request_once(const char *path, const void *body, size_t size, const char *content_type,
+    bool mutation, wifi_result_t *result, board_voice_stream_t *stream, int read_timeout_ms, bool *transport_failed)
 {
+    *transport_failed = false;
     const char *error = ensure_connection();
     if (error) {
         strlcpy(result->error, error, sizeof(result->error));
@@ -571,14 +574,20 @@ static cJSON *relay_request(const char *path, const void *body, size_t size, con
             vTaskDelay(1);
         }
     }
-    cJSON *reply = sent ? receive_json(true, 46000) : NULL;
+    cJSON *reply = sent ? receive_json(true, read_timeout_ms) : NULL;
     const cJSON *status = cJSON_GetObjectItemCaseSensitive(reply, "status");
     const bool valid = exact(reply, "id", id) && cJSON_IsNumber(status);
     cJSON *data = valid ? cJSON_DetachItemFromObjectCaseSensitive(reply, "body") : NULL;
     int code = valid ? status->valueint : 0;
     cJSON_Delete(reply);
-    if (code >= 200 && code < 300 && cJSON_IsObject(data)) return data;
-    if (!valid || !data) board_relay_disconnect();
+    if (code >= 200 && code < 300 && cJSON_IsObject(data)) {
+        last_rx_us = esp_timer_get_time();
+        return data;
+    }
+    if (!valid || !data) {
+        *transport_failed = true;
+        board_relay_disconnect();
+    }
     result->delivery_unknown = mutation && (!valid || code >= 500 || (code >= 200 && code < 300));
     error = field(data, "error");
     if (error[0] || !result->error[0]) {
@@ -586,6 +595,26 @@ static cJSON *relay_request(const char *path, const void *body, size_t size, con
     }
     cJSON_Delete(data);
     return NULL;
+}
+
+static cJSON *relay_request(const char *path, const void *body, size_t size, const char *content_type,
+    bool mutation, wifi_result_t *result, board_voice_stream_t *stream)
+{
+    const bool reused = board_relay_connected();
+    const bool idempotent_get = !mutation && !body && !stream;
+    // After sleep or an idle pause, a persistent WebSocket may be half-open.
+    // Fail fast on a stale read-only GET and reconnect once transparently.
+    const bool stale = reused && idempotent_get && esp_timer_get_time() - last_rx_us >= 25000000LL;
+    bool transport_failed = false;
+    cJSON *reply = relay_request_once(path, body, size, content_type, mutation, result, stream,
+        stale ? 12000 : 46000, &transport_failed);
+    if (!reply && reused && idempotent_get && transport_failed &&
+        !(interruptible_read && board_wifi_voice_pause_requested())) {
+        result->error[0] = 0;
+        reply = relay_request_once(path, body, size, content_type, mutation, result, stream,
+            46000, &transport_failed);
+    }
+    return reply;
 }
 
 cJSON *board_relay_call(const char *path, const void *body, size_t size, const char *content_type,

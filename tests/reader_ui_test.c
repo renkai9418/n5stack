@@ -42,6 +42,29 @@ static size_t pools;
 #include "reader_ui.inc"
 
 _Alignas(LV_DRAW_BUF_ALIGN) static uint16_t pixels[SCREEN_W * SCREEN_H];
+static lv_point_t pointer_pos;
+static lv_indev_state_t pointer_state = LV_INDEV_STATE_RELEASED;
+
+static void pointer_read(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    (void)indev;
+    data->point = pointer_pos;
+    data->state = pointer_state;
+}
+
+static void drag_vertical(lv_indev_t *indev, int32_t x, int32_t y_start, int32_t y_end)
+{
+    pointer_pos = (lv_point_t){x, y_start};
+    pointer_state = LV_INDEV_STATE_PRESSED;
+    lv_indev_read(indev);
+    const int steps = 8;
+    for (int i = 1; i <= steps; ++i) {
+        pointer_pos.y = y_start + (y_end - y_start) * i / steps;
+        lv_indev_read(indev);
+    }
+    pointer_state = LV_INDEV_STATE_RELEASED;
+    lv_indev_read(indev);
+}
 
 static void flush(lv_display_t *display, const lv_area_t *area, uint8_t *bytes)
 {
@@ -94,6 +117,16 @@ static void note_check(unsigned n, bool extra)
     lv_obj_get_coords(content, &outer);
     int visible = (view.y2 < outer.y2 ? view.y2 : outer.y2) - view.y1 + 1;
     assert(visible >= 120 && !lv_obj_get_scroll_bottom(content) && !lv_obj_get_scroll_right(studio_note_pages));
+    assert(lv_obj_has_flag(studio_note_view, LV_OBJ_FLAG_CLICKABLE) &&
+           lv_obj_has_flag(studio_note_view, LV_OBJ_FLAG_SCROLLABLE));
+    if (lv_obj_get_scroll_bottom(studio_note_view) > 0) {
+        lv_indev_t *indev = lv_indev_get_next(NULL);
+        assert(indev);
+        const int32_t cx = (view.x1 + view.x2) / 2;
+        drag_vertical(indev, cx, view.y2 - 12, view.y1 + 12);
+        assert(lv_obj_get_scroll_y(studio_note_view) > 0);
+        lv_obj_scroll_to_y(studio_note_view, 0, LV_ANIM_OFF);
+    }
     if (n == 900) frame(extra ? "note-two" : "note-one");
     char rebuilt[4096] = {0};
     unsigned pages = 0;
@@ -240,6 +273,9 @@ int main(int argc, char **argv)
     lv_display_t *display = lv_display_create(SCREEN_W, SCREEN_H);
     lv_display_set_buffers(display, pixels, NULL, sizeof(pixels), LV_DISPLAY_RENDER_MODE_FULL);
     lv_display_set_flush_cb(display, flush);
+    lv_indev_t *pointer = lv_indev_create();
+    lv_indev_set_type(pointer, LV_INDEV_TYPE_POINTER);
+    lv_indev_set_read_cb(pointer, pointer_read);
     extend_display_pool();
     base();
     note_check(230, false);

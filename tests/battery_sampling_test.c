@@ -8,17 +8,29 @@
 
 #define CONFIG_MAGEAI_YIXING_Y2 1
 #define ESP_OK 0
+#define ESP_ERR_TIMEOUT 263
+#define vTaskDelay(t) (++adc_delays)
 #define portMUX_TYPE int
 #define portMUX_INITIALIZER_UNLOCKED 0
 #define portENTER_CRITICAL(p) ((void)(p))
 #define portEXIT_CRITICAL(p) ((void)(p))
 #define esp_timer_get_time() (seconds * 1000000LL)
 #define usb_serial_jtag_is_connected() usb_present
-#define adc_oneshot_read(a,b,c) (*(c)=pin_mv,adc_error)
+#define adc_oneshot_read(a,b,c) fake_adc_read((c))
 #define adc_cali_raw_to_voltage(a,b,c) (*(c)=(b),cal_error)
 static int charge_expander=1, adc=1, calibration=1;
 static bool usb_present, bus_error, adc_error, cal_error;
 static int seconds, pin_mv, input=16, polarity, direction=16;
+static int adc_timeouts, adc_delays;
+static int fake_adc_read(int *c)
+{
+    if (adc_timeouts > 0) {
+        --adc_timeouts;
+        return ESP_ERR_TIMEOUT;
+    }
+    *c = pin_mv;
+    return adc_error;
+}
 static bool add_expander(void) { return true; }
 
 static int i2c_master_transmit_receive(int handle, const uint8_t *reg, int n, uint8_t *value, int m, int ms)
@@ -108,6 +120,11 @@ int main(int argc, char **argv)
         assert(snapshot.filtered < 0);
         tick(3955);
         assert(snapshot.filtered >= 0);
+        // Transient ESP32-S3 ADC2 Wi-Fi timeouts retry without wiping the 5-sample filter.
+        adc_timeouts = 2;
+        adc_delays = 0;
+        tick(3955);
+        assert(snapshot.filtered >= 0 && adc_timeouts == 0 && adc_delays == 2);
         seconds += 3;
         assert(!strcmp(board_y2_battery_snapshot().estimate.reason, "stale"));
         tick(3955);
