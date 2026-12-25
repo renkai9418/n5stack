@@ -284,6 +284,8 @@ static void battery_fields(cJSON *frame, board_y2_battery_t battery)
     cJSON_AddNumberToObject(frame, "resetReason", esp_reset_reason());
     cJSON_AddNumberToObject(frame, "batterySampleMs", battery.time_us / 1000);
     cJSON_AddBoolToObject(frame, "batteryLow", battery.low);
+    cJSON_AddBoolToObject(frame, "batteryLowPower", battery.low_power);
+    cJSON_AddBoolToObject(frame, "batteryCritical", battery.critical);
     cJSON_AddBoolToObject(frame, "usbHost", battery.usb_host);
     cJSON_AddBoolToObject(frame, "batteryCalibrated", battery.calibrated);
     cJSON_AddNumberToObject(frame, "p4Input", battery.signal.inputs < 0 ? -1 : (battery.signal.inputs >> 4) & 1);
@@ -2486,7 +2488,6 @@ static void y2_power_key_task(void *arg)
     const TickType_t hold = pdMS_TO_TICKS(2000);
     const bool notify = y2_key_wakeup_init();
     atomic_store(&power_key_wakeup, notify);
-    bool powered = true;
     for (;;) {
         // A press already in progress at boot is the one that powered the board on.
         while (gpio_get_level(GPIO_NUM_21) == 0) vTaskDelay(poll);
@@ -2507,12 +2508,10 @@ static void y2_power_key_task(void *arg)
         if (duration < pdMS_TO_TICKS(50)) continue;
         atomic_store(&power_key_ms, pdTICKS_TO_MS(duration));
         atomic_store(&power_key_at_ms, (uint32_t)(esp_timer_get_time() / 1000));
-        if (!powered) {
+        if (!atomic_load(&power_latched)) {
             y2_latch_power(true);
-            powered = true;
             board_screen_set_powered(true);
         } else if (duration >= hold) {
-            powered = false;
             y2_latch_power(false);
             board_screen_set_powered(false);
         } else {
@@ -2558,6 +2557,15 @@ void app_main(void)
 #if CONFIG_MAGEAI_DISPLAY_BOARD
 #if CONFIG_MAGEAI_YIXING_Y2
         poll_battery_trace();
+        {
+            const board_y2_battery_t battery = board_y2_battery_snapshot();
+            if (wifi_initialized) board_wifi_set_low_power(battery.low_power);
+            if (battery.critical && !usb_serial_jtag_is_connected() && atomic_load(&power_latched)) {
+                status("battery-critical", "Battery critically low, shutting down");
+                board_screen_set_powered(false);
+                y2_latch_power(false);
+            }
+        }
 #endif
         poll_wifi();
         poll_studio();

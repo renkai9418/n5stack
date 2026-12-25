@@ -19,7 +19,9 @@
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #if CONFIG_MAGEAI_YIXING_Y2
+#include "driver/ledc.h"
 #include "esp_lcd_panel_vendor.h"
+#include "yixing_y2_keys.h"
 #include "yixing_y2_touch.h"
 #else
 #include "esp_lcd_st7796.h"
@@ -79,11 +81,40 @@ static y2_page_sync_t page_sync;
 static unsigned dispatch_generation, pending_generation;
 static y2_page_observation_t pending_observation;
 static void reset_page_sync(bool requested, bool same_page);
-static lv_timer_t *touch_timer;
+static lv_timer_t *touch_timer, *side_keys_timer;
+static y2_side_keys_t side_keys;
+static bool backlight_pwm, backlight_dim;
 
 static uint32_t screen_tick_ms(void)
 {
     return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+static void y2_backlight_init(void)
+{
+    const ledc_timer_config_t timer = {
+        .speed_mode = LEDC_LOW_SPEED_MODE, .duty_resolution = LEDC_TIMER_10_BIT,
+        .timer_num = LEDC_TIMER_0, .freq_hz = 5000, .clk_cfg = LEDC_AUTO_CLK,
+    };
+    const ledc_channel_config_t channel = {
+        .gpio_num = BACKLIGHT_PIN, .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel = LEDC_CHANNEL_0, .timer_sel = LEDC_TIMER_0, .duty = 0, .hpoint = 0,
+    };
+    if (ledc_timer_config(&timer) == ESP_OK && ledc_channel_config(&channel) == ESP_OK) {
+        backlight_pwm = true;
+    } else {
+        ESP_LOGW(TAG, "Backlight PWM unavailable, using digital GPIO");
+    }
+}
+
+static esp_err_t y2_set_backlight(bool on, bool dim)
+{
+    if (!backlight_pwm) return gpio_set_level(BACKLIGHT_PIN, on ? 1 : 0);
+    if (!on) return ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, 0);
+    // ~45% duty when battery <= 20% cuts LED current and voltage sag while remaining readable.
+    const uint32_t duty = dim ? 460 : 1023;
+    const esp_err_t err = ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, duty);
+    return err == ESP_OK ? ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0) : err;
 }
 #endif
 static bool screen_powered = true;
@@ -91,13 +122,28 @@ static uint16_t screen_idle_seconds = DEFAULT_SCREEN_IDLE_SECONDS;
 static int64_t screen_activity_us;
 #if CONFIG_MAGEAI_YIXING_Y2
 static i2c_master_dev_handle_t y2_touch;
-static atomic_uint touch_reads, touch_errors, touch_presses;
+static atomic_uint touch_reads, touch_errors, touch_presses, touch_recoveries;
 
 void board_y2_touch_stats(cJSON *frame)
 {
     cJSON_AddNumberToObject(frame, "touchReads", atomic_load(&touch_reads));
     cJSON_AddNumberToObject(frame, "touchErrors", atomic_load(&touch_errors));
     cJSON_AddNumberToObject(frame, "touchPresses", atomic_load(&touch_presses));
+    cJSON_AddNumberToObject(frame, "touchRecoveries", atomic_load(&touch_recoveries));
+    cJSON_AddNumberToObject(frame, "i2cRecoveries", board_y2_i2c_recoveries());
+}
+
+static void y2_touch_configure(void)
+{
+    // Same thresholds and scan periods as the board's FT5x06 driver.
+    static const uint8_t settings[][2] = {
+        {0x80, 70}, {0x81, 60}, {0x82, 16}, {0x83, 60}, {0x84, 10},
+        {0x85, 20}, {0x87, 2}, {0x88, 12}, {0x89, 40},
+    };
+    for (size_t i = 0; i < sizeof(settings) / sizeof(settings[0]); ++i) {
+        if (i2c_master_transmit(y2_touch, settings[i], 2, 20) != ESP_OK)
+            atomic_fetch_add(&touch_errors, 1);
+    }
 }
 #else
 static lv_indev_read_cb_t touch_driver_read;
@@ -134,7 +180,11 @@ static void set_screen_awake(bool awake)
     if (screen_awake == awake) return;
     lv_timer_t *refresh = lv_display_get_refr_timer(display_handle);
     if (!awake) {
+#if CONFIG_MAGEAI_YIXING_Y2
+        if (y2_set_backlight(false, false) != ESP_OK) return;
+#else
         if (gpio_set_level(BACKLIGHT_PIN, 0) != ESP_OK) return;
+#endif
         close_approval_confirmation(NULL);
         close_note_confirmation();
         invalidate_draft_action();
@@ -144,7 +194,11 @@ static void set_screen_awake(bool awake)
     const esp_err_t err = esp_lcd_panel_disp_on_off(lcd_panel, awake);
     if (err != ESP_OK) ESP_LOGW(TAG, "LCD power change: %s", esp_err_to_name(err));
     if (awake) {
+#if CONFIG_MAGEAI_YIXING_Y2
+        if (y2_set_backlight(true, backlight_dim) != ESP_OK) return;
+#else
         if (gpio_set_level(BACKLIGHT_PIN, 1) != ESP_OK) return;
+#endif
         if (!panel_test_timer) {
             lv_obj_invalidate(lv_display_get_screen_active(display_handle));
             lv_timer_resume(refresh);
@@ -153,6 +207,14 @@ static void set_screen_awake(bool awake)
     screen_awake = awake;
 #if CONFIG_MAGEAI_YIXING_Y2
     if (touch_timer) lv_timer_set_period(touch_timer, awake ? 12 : 36);
+    if (side_keys_timer) {
+        if (awake) {
+            y2_side_keys_reset(&side_keys);
+            lv_timer_resume(side_keys_timer);
+        } else {
+            lv_timer_pause(side_keys_timer);
+        }
+    }
     reset_page_sync(awake, true);
     refresh_agent_chrome();
 #endif
@@ -179,6 +241,7 @@ static void screen_touch_read(lv_indev_t *input, lv_indev_data_t *data)
 {
 #if CONFIG_MAGEAI_YIXING_Y2
     static bool wait_up;
+    static unsigned consecutive_errors;
     const uint8_t reg = 0x02;
     uint8_t packet[5];
     int x = 0, y = 0;
@@ -191,12 +254,24 @@ static void screen_touch_read(lv_indev_t *input, lv_indev_data_t *data)
         // A failed read must never confirm the button under a held finger.
         if (physical_touch.down) lv_indev_wait_release(input);
         wait_up = true;
+        if (++consecutive_errors >= 5) {
+            consecutive_errors = 0;
+            // Recover stuck I2C/FT6336 without touching shared LCD reset GPIO7.
+            if (board_y2_i2c_recover() == ESP_OK) {
+                y2_touch_configure();
+                atomic_fetch_add(&touch_recoveries, 1);
+            }
+        }
     } else if (state == Y2_TOUCH_UP) {
+        consecutive_errors = 0;
         wait_up = false;
     } else if (!wait_up) {
+        consecutive_errors = 0;
         if (!physical_touch.down) atomic_fetch_add(&touch_presses, 1);
         data->point = (lv_point_t){x, y};
         data->state = LV_INDEV_STATE_PRESSED;
+    } else {
+        consecutive_errors = 0;
     }
 #else
     touch_driver_read(input, data);
@@ -508,6 +583,7 @@ static lv_obj_t *studio_voice_label;
 static lv_obj_t *studio_note_label;
 static lv_obj_t *studio_note_status, *studio_note_view, *studio_note_pages;
 static lv_obj_t *studio_note_prev, *studio_note_next, *studio_note_discard;
+static lv_obj_t *shell_content;
 #if CONFIG_MAGEAI_ES3C40P
 static lv_obj_t *studio_note_save, *studio_note_history;
 #endif
@@ -1072,6 +1148,10 @@ static void update_battery(lv_timer_t *timer)
     // A language change should only repaint the last sample.
     if (timer) board_battery_sample();
     const board_y2_battery_t sample = board_y2_battery_snapshot();
+    if (sample.low_power != backlight_dim) {
+        backlight_dim = sample.low_power;
+        if (screen_awake) y2_set_backlight(true, backlight_dim);
+    }
     const int percent = sample.estimate.percent;
     const bool charging = sample.power == Y2_CHARGING;
     const char *label_text = text;
@@ -1428,6 +1508,7 @@ static void render_launcher(void)
     };
     lv_obj_set_style_pad_hor(shell, 0, 0);
     lv_obj_t *grid = plain(shell);
+    shell_content = grid;
     lv_obj_set_size(grid, SCREEN_W, 0);
     lv_obj_set_flex_grow(grid, 1);
     lv_obj_add_flag(grid, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
@@ -1571,6 +1652,45 @@ static void note_draft_page(lv_event_t *event)
     draft->page += delta;
     refresh_studio_voice();
     lv_obj_scroll_to_y(studio_note_view, 0, LV_ANIM_OFF);
+}
+
+static bool scroll_vertical_step(lv_obj_t *target, int delta)
+{
+    if (!target || !lv_obj_has_flag(target, LV_OBJ_FLAG_SCROLLABLE) || !delta) return false;
+    lv_obj_update_layout(target);
+    const int32_t avail = delta > 0 ? lv_obj_get_scroll_bottom(target) : lv_obj_get_scroll_top(target);
+    if (avail <= 0) return false;
+    int32_t step = (lv_obj_get_content_height(target) * 3) / 4;
+    if (step < 48) step = 48;
+    if (step > 240) step = 240;
+    if (step > avail) step = avail;
+    const int32_t cur = lv_obj_get_scroll_y(target);
+    const int32_t next = delta > 0 ? cur + step : (cur > step ? cur - step : 0);
+    lv_obj_scroll_to_y(target, next, LV_ANIM_OFF);
+    return true;
+}
+
+static bool side_key_scroll_reader(int delta)
+{
+    if (shell_page == SHELL_STUDIO_VOICE) {
+        if (note_menu_open) return scroll_vertical_step(note_menu, delta);
+        if (scroll_vertical_step(studio_note_view, delta)) return true;
+        note_draft_t *draft = note_current(&notes);
+        if (delta < 0 ? !draft->page : note_boundary(draft, (draft->page + 1) * NOTE_PAGE_BYTES) >= draft->length)
+            return false;
+        draft->page += delta;
+        refresh_studio_voice();
+        lv_obj_scroll_to_y(studio_note_view, 0, LV_ANIM_OFF);
+        return true;
+    }
+    if (shell_page == SHELL_MESSAGE) {
+        if (scroll_vertical_step(shell_content, delta)) return true;
+        if (!reading_text || (delta < 0 ? !reading_page : reading_page + 1 >= reading_pages)) return false;
+        reading_page += delta;
+        show_shell(SHELL_MESSAGE);
+        return true;
+    }
+    return false;
 }
 
 static void note_discard(lv_event_t *event)
@@ -2980,6 +3100,7 @@ static void show_shell(shell_page_t page)
     sync_choice_sheet();
     wifi_settings_label = NULL;
     usage_content = NULL;
+    shell_content = NULL;
     if (wifi_password) lv_textarea_set_text(wifi_password, "");
     wifi_password = wifi_device_feedback = wifi_device_submit = wifi_device_keyboard = wifi_device_reveal_label = NULL;
     workstation_status = NULL;
@@ -3044,6 +3165,7 @@ static void show_shell(shell_page_t page)
     shell_header(named_app ? studio_text(opened, "title") : tr(title),
         page == SHELL_STUDIO_RUN ? studio_run_parent : pages[page].parent);
     lv_obj_t *content = column(shell, 7);
+    shell_content = content;
     lv_obj_set_style_pad_top(content, 8, 0);
     lv_obj_set_style_pad_bottom(content, 9, 0);
     lv_obj_set_flex_grow(content, 1);
@@ -3713,6 +3835,35 @@ static void create_ui(void)
     lv_timer_create(update_clock, 500, NULL);
 }
 
+#if CONFIG_MAGEAI_YIXING_Y2
+static void poll_side_keys(lv_timer_t *timer)
+{
+    (void)timer;
+    if (!screen_awake || !screen_powered || panel_test_timer || recording_active ||
+        wifi_setup_panel || pairing_panel) return;
+    bool up = false, down = false;
+    const bool ok = board_y2_side_keys_read(&up, &down);
+    const int64_t now = esp_timer_get_time();
+    const y2_side_key_action_t action = y2_side_keys_update(&side_keys, ok, up, down, now);
+    if (action == Y2_SIDE_KEY_NONE) return;
+    screen_activity_us = now;
+    const int delta = (int)action;
+    if (shell_page == SHELL_STUDIO_VOICE || shell_page == SHELL_MESSAGE) {
+        side_key_scroll_reader(delta);
+    } else if (shell_page == SHELL_AGENT) {
+        if (choice_overlay && !lv_obj_has_flag(choice_overlay, LV_OBJ_FLAG_HIDDEN)) {
+            scroll_vertical_step(choice_panel, delta);
+        } else if (draft_visible && draft_view && !lv_obj_has_flag(draft_view, LV_OBJ_FLAG_HIDDEN)) {
+            scroll_vertical_step(draft_view, delta);
+        } else {
+            scroll_vertical_step(items, delta);
+        }
+    } else {
+        scroll_vertical_step(shell_content, delta);
+    }
+}
+#endif
+
 esp_err_t board_screen_start(i2c_master_bus_handle_t i2c, board_command_fn command)
 {
     post = command;
@@ -3729,6 +3880,9 @@ esp_err_t board_screen_start(i2c_master_bus_handle_t i2c, board_command_fn comma
 #endif
     gpio_config_t backlight = {.pin_bit_mask = 1ULL << BACKLIGHT_PIN, .mode = GPIO_MODE_OUTPUT};
     ESP_RETURN_ON_ERROR(gpio_config(&backlight), TAG, "backlight");
+#if CONFIG_MAGEAI_YIXING_Y2
+    y2_backlight_init();
+#endif
     const spi_bus_config_t spi = {
 #if CONFIG_MAGEAI_YIXING_Y2
         .mosi_io_num = GPIO_NUM_8, .miso_io_num = GPIO_NUM_NC, .sclk_io_num = GPIO_NUM_9,
@@ -3807,22 +3961,14 @@ esp_err_t board_screen_start(i2c_master_bus_handle_t i2c, board_command_fn comma
     if (!screen_awake) return ESP_FAIL;
 
 #if CONFIG_MAGEAI_YIXING_Y2
-    // Use bounded I2C transactions. The generic LCD IO waits forever and the
-    // LVGL port aborts on a failed read. GPIO7 also resets the LCD, so leave it alone.
+    // Use bounded I2C transactions at 100 kHz (matching PCA9557 on the shared
+    // internal-pullup bus). GPIO7 also resets the LCD, so never toggle it here.
     const i2c_device_config_t touch_cfg = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
-        .device_address = ESP_LCD_TOUCH_IO_I2C_FT5x06_ADDRESS, .scl_speed_hz = 400000,
+        .device_address = ESP_LCD_TOUCH_IO_I2C_FT5x06_ADDRESS, .scl_speed_hz = 100000,
     };
     ESP_RETURN_ON_ERROR(i2c_master_bus_add_device(i2c, &touch_cfg, &y2_touch), TAG, "touch IO");
-    // Same thresholds and scan periods as the board's FT5x06 driver.
-    static const uint8_t settings[][2] = {
-        {0x80, 70}, {0x81, 60}, {0x82, 16}, {0x83, 60}, {0x84, 10},
-        {0x85, 20}, {0x87, 2}, {0x88, 12}, {0x89, 40},
-    };
-    for (size_t i = 0; i < sizeof(settings) / sizeof(settings[0]); ++i) {
-        if (i2c_master_transmit(y2_touch, settings[i], 2, 20) != ESP_OK)
-            atomic_fetch_add(&touch_errors, 1);
-    }
+    y2_touch_configure();
     if (!lvgl_port_lock(0)) return ESP_FAIL;
     lv_indev_t *indev = lv_indev_create();
     if (!indev) {
@@ -3832,6 +3978,8 @@ esp_err_t board_screen_start(i2c_master_bus_handle_t i2c, board_command_fn comma
     lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
     lv_indev_set_display(indev, disp);
     touch_timer = lv_indev_get_read_timer(indev);
+    y2_side_keys_reset(&side_keys);
+    side_keys_timer = lv_timer_create(poll_side_keys, 40, NULL);
 #else
     esp_lcd_panel_io_i2c_config_t touch_io = ESP_LCD_TOUCH_IO_I2C_FT5x06_CONFIG();
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_i2c(i2c, &touch_io, &io), TAG, "touch IO");

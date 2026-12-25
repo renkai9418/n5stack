@@ -242,6 +242,22 @@ esp_err_t board_wifi_clear(void)
     return err == ESP_OK ? board_relay_clear() : err;
 }
 
+static atomic_bool low_power_requested;
+static int8_t applied_tx_power = -1;
+
+static void apply_wifi_tx_power(bool force)
+{
+    const int8_t target = atomic_load(&low_power_requested) ? 52 : 78;
+    if (!force && applied_tx_power == target) return;
+    if (esp_wifi_set_max_tx_power(target) == ESP_OK) applied_tx_power = target;
+}
+
+void board_wifi_set_low_power(bool low_power)
+{
+    atomic_store(&low_power_requested, low_power);
+    apply_wifi_tx_power(false);
+}
+
 static void link_event(void *arg, esp_event_base_t event_base, int32_t event_id, void *data)
 {
     (void)arg;
@@ -251,6 +267,7 @@ static void link_event(void *arg, esp_event_base_t event_base, int32_t event_id,
     } else if (event_base == IP_EVENT) {
         atomic_store(&online, event_id == IP_EVENT_STA_GOT_IP);
     } else {
+        if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) apply_wifi_tx_power(true);
         atomic_store(&online, false);
         atomic_store(&reconnect, true);
     }

@@ -79,6 +79,23 @@ int main(int argc, char **argv)
     assert(y2_power_state(0, 4300, false) == Y2_POWER_UNKNOWN);
     assert(y2_power_state(0, 4650, false) == Y2_POWER_UNKNOWN);
     assert(y2_power_state(-1, 4427, false) == Y2_POWER_UNKNOWN);
+    // Hysteretic low-power shedding (<=20% enter, >=25% exit, off on USB/charging).
+    assert(!y2_low_power_mode(false, 21, false, Y2_ON_BATTERY, false));
+    assert(y2_low_power_mode(false, 20, false, Y2_ON_BATTERY, false));
+    assert(y2_low_power_mode(true, 24, false, Y2_ON_BATTERY, false));
+    assert(!y2_low_power_mode(true, 25, false, Y2_ON_BATTERY, false));
+    assert(y2_low_power_mode(false, 30, true, Y2_ON_BATTERY, false));
+    assert(!y2_low_power_mode(true, 10, true, Y2_CHARGING, false));
+    assert(!y2_low_power_mode(true, 10, true, Y2_ON_BATTERY, true));
+    // Critical cutoff: 10 consecutive 1 Hz battery readings <= 3380 mV, reset on gap/higher/USB.
+    y2_low_alarm_t crit = {0};
+    for (int t = 1; t <= 9; ++t) assert(!y2_critical_voltage(&crit, 3380, Y2_ON_BATTERY, false, t * 1000000LL));
+    assert(y2_critical_voltage(&crit, 3380, Y2_ON_BATTERY, false, 10 * 1000000LL));
+    assert(!y2_critical_voltage(&crit, 3380, Y2_ON_BATTERY, true, 11 * 1000000LL));
+    for (int t = 12; t <= 16; ++t) assert(!y2_critical_voltage(&crit, 3350, Y2_ON_BATTERY, false, t * 1000000LL));
+    assert(!y2_critical_voltage(&crit, 3350, Y2_ON_BATTERY, false, 20 * 1000000LL)); // gap resets count to 1
+    for (int t = 21; t <= 28; ++t) assert(!y2_critical_voltage(&crit, 3350, Y2_ON_BATTERY, false, t * 1000000LL));
+    assert(y2_critical_voltage(&crit, 3350, Y2_ON_BATTERY, false, 29 * 1000000LL));
     if (argc > 1 && argv[1][0] == 'r') {
         test_history_and_change();
         return 0;

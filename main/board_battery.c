@@ -37,6 +37,8 @@ static board_y2_battery_t snapshot = {
 };
 static y2_estimator_t estimator = Y2_ESTIMATOR_INIT;
 static y2_low_alarm_t alarm_state;
+static y2_low_alarm_t critical_state;
+static bool low_power_state;
 static board_y2_battery_t *trace;
 static unsigned sequence;
 
@@ -185,10 +187,13 @@ int board_battery_sample(void)
     const bool host = usb_serial_jtag_is_connected();
     const y2_power_state_t power = y2_power_state(signal.charging, millivolts, host);
     const int level = millivolts > BATTERY_ESTIMATE_MAX_MV ? -1 : estimate_percent(millivolts);
+    const bool low = y2_low_voltage(&alarm_state, level, now);
+    low_power_state = y2_low_power_mode(low_power_state, level, low, power, host);
+    const bool critical = y2_critical_voltage(&critical_state, millivolts, power, host, now);
     board_y2_battery_t sample = {
         .raw = valid ? raw : -1, .filtered = filtered, .millivolts = millivolts,
         .time_us = now, .signal = signal, .usb_host = host, .calibrated = calibrated,
-        .low = y2_low_voltage(&alarm_state, level, now),
+        .low = low, .low_power = low_power_state, .critical = critical,
         .power = power, .estimate = y2_update_battery_estimate(&estimator, level, power, now),
     };
     if (!valid) sample.estimate.reason = "adc-error";

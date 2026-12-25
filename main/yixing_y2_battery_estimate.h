@@ -32,6 +32,8 @@ typedef struct {
 } y2_low_alarm_t;
 
 bool y2_low_voltage(y2_low_alarm_t *alarm, int level, int64_t now_us);
+bool y2_low_power_mode(bool current, int level, bool low_alarm, y2_power_state_t power, bool usb_host);
+bool y2_critical_voltage(y2_low_alarm_t *critical, int millivolts, y2_power_state_t power, bool usb_host, int64_t now_us);
 
 // History is scoped to this boot. Only accepted measurements refresh its age.
 typedef struct {

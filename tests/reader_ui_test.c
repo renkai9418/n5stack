@@ -126,6 +126,16 @@ static void note_check(unsigned n, bool extra)
         drag_vertical(indev, cx, view.y2 - 12, view.y1 + 12);
         assert(lv_obj_get_scroll_y(studio_note_view) > 0);
         lv_obj_scroll_to_y(studio_note_view, 0, LV_ANIM_OFF);
+        // Side-key down scrolls through the current draft page, then turns to page 2.
+        assert(side_key_scroll_reader(1) && lv_obj_get_scroll_y(studio_note_view) > 0);
+        if (n >= 900) {
+            unsigned steps = 0;
+            while (note_current(&notes)->page == 0 && steps++ < 16) assert(side_key_scroll_reader(1));
+            assert(note_current(&notes)->page == 1 && lv_obj_get_scroll_y(studio_note_view) == 0);
+            assert(side_key_scroll_reader(-1) && note_current(&notes)->page == 0);
+        } else {
+            lv_obj_scroll_to_y(studio_note_view, 0, LV_ANIM_OFF);
+        }
     }
     if (n == 900) frame(extra ? "note-two" : "note-one");
     char rebuilt[4096] = {0};
@@ -217,7 +227,17 @@ static void reader_check(void)
         assert(reading_pages > 1 && reading_pages <= 10);
         body = lv_obj_get_child(content, 2);
         assert(lv_obj_check_type(body, &lv_spangroup_class));
-        if (reading_page == 0) frame("message-table");
+        if (reading_page == 0) {
+            frame("message-table");
+            if (lv_obj_get_scroll_bottom(content) > 0) {
+                assert(side_key_scroll_reader(1) && lv_obj_get_scroll_y(content) > 0);
+                unsigned steps = 0;
+                while (reading_page == 0 && steps++ < 20) assert(side_key_scroll_reader(1));
+                assert(reading_page == 1);
+                reading_page = 0;
+                lv_obj_scroll_to_y(content, 0, LV_ANIM_OFF);
+            }
+        }
     } while (++reading_page < reading_pages);
     printf("expanded/history Markdown, retained truncation, table rows=60 pages=%u\n", reading_pages);
     free(reading_text);

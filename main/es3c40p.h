@@ -25,10 +25,13 @@
 
 void board_y2_charging_init(i2c_master_bus_handle_t bus);
 y2_charge_signal_t board_y2_charging_sample(void);
+esp_err_t board_y2_i2c_recover(void);
+unsigned board_y2_i2c_recoveries(void);
+bool board_y2_side_keys_read(bool *up_pressed, bool *down_pressed);
 void board_y2_touch_stats(cJSON *frame);
 typedef struct {
     int raw, filtered, millivolts;
-    bool calibrated, usb_host, low;
+    bool calibrated, usb_host, low, low_power, critical;
     int64_t time_us;
     y2_charge_signal_t signal;
     y2_power_state_t power;

@@ -66,6 +66,8 @@ def reader_handlers(screen):
         + function(screen, 'static void note_discard(')
         + function(screen, 'static void note_more_toggle(')
         + function(screen, 'static void note_draft_page(')
+        + function(screen, 'static bool scroll_vertical_step(')
+        + function(screen, 'static bool side_key_scroll_reader(')
         + function(screen, 'static const char *field(const cJSON *record, const char *name)\n{')
         + function(screen, 'static void style_chat_span(')
         + function(screen, 'static void extend_display_pool(')
@@ -122,7 +124,8 @@ def main():
             for params in runs:
                 subprocess.run([out / name, *params], check=True)
 
-        test("y2_touch", function(screen, "static void filter_screen_touch(")
+        test("y2_touch", function(screen, "static void y2_touch_configure(")
+             + function(screen, "static void filter_screen_touch(")
              + function(screen, "static void screen_touch_read("))
         test("y2_power_key", section((MAIN / "es3c40p.h").read_text(), "#define BOARD_Y2_SDA_PIN", "void board_y2_charging_init(")
              + function(app, "static bool y2_prepare_sleep_pins(")

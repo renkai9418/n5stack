@@ -94,6 +94,37 @@ bool y2_low_voltage(y2_low_alarm_t *alarm, int level, int64_t now_us)
     return alarm->active;
 }
 
+// Shed display/RF load below ~20% on battery (hysteresis 20% -> 25%) to prevent
+// voltage-sag I2C/touch lockups when cell internal resistance rises.
+bool y2_low_power_mode(bool current, int level, bool low_alarm, y2_power_state_t power, bool usb_host)
+{
+    if (usb_host || power != Y2_ON_BATTERY) return false;
+    if (low_alarm) return true;
+    if (level < 0) return current;
+    if (!current && level <= 20) return true;
+    if (current && level >= 25) return false;
+    return current;
+}
+
+// Clean software cutoff after 10 consecutive 1 Hz battery readings <= 3380 mV
+// (below the 0% 3400 mV floor), avoiding brownout hangs during deep discharge.
+bool y2_critical_voltage(y2_low_alarm_t *critical, int millivolts, y2_power_state_t power, bool usb_host, int64_t now_us)
+{
+    const int64_t elapsed = now_us - critical->last_us;
+    if (elapsed > CHECK_MAX_INTERVAL_US || elapsed < 0) critical->count = 0;
+    if (usb_host || power != Y2_ON_BATTERY || millivolts < 2500 || millivolts > 3380) {
+        critical->count = 0;
+        critical->active = false;
+    } else if (critical->count && elapsed < CHECK_MIN_INTERVAL_US) {
+        return critical->active;
+    } else if (++critical->count >= 10) {
+        critical->count = 10;
+        critical->active = true;
+    }
+    critical->last_us = now_us;
+    return critical->active;
+}
+
 static void reset_confirmation(y2_estimator_t *state)
 {
     state->full_samples = 0;

@@ -35,6 +35,7 @@ bool board_wifi_full_history_available(void);
 bool board_wifi_history_browse_available(void);
 bool board_wifi_unpaired(void);
 bool board_wifi_online(void);
+void board_wifi_set_low_power(bool low_power);
 bool board_wifi_pause_relay_for_voice(void);
 bool board_wifi_voice_pause_requested(void);
 void board_wifi_resume_relay_after_voice(void);
